@@ -22,12 +22,16 @@
 #     type: playbook
 #     source: public_endpoints_validate.yml
 #
-# The endpoints are the public URLs of the Keystone catalog, plus Horizon and the
+# The endpoints are the public URLs of the Keystone catalog (object-store is skipped
+# when Swift is disabled, as Ceph RGW serves it), plus Horizon and the
 # noVNC proxy when their resources exist (they are not in the catalog).
 #
 # Parameters:
 #   cifmw_public_endpoints_ns: namespace of the control plane (the namespace passed
 #       by run_hook, else openstack)
+#   cifmw_public_endpoints_region: catalog region of the control plane (default
+#       regionOne). Other regions, such as the SKMO leaf, are served by another
+#       control plane and have no Route or Service in this namespace.
 
 - name: Validate the public endpoints
   hosts: localhost
@@ -39,7 +43,8 @@
     - name: Get the public URLs of the catalog from the openstackclient pod
       ansible.builtin.command: >-
         {{ _oc }} exec openstackclient --
-        openstack endpoint list --interface public -f json
+        openstack endpoint list --interface public
+        --region {{ cifmw_public_endpoints_region | default('regionOne') }} -f json
       register: _catalog
       changed_when: false
 
@@ -97,8 +102,14 @@
     - name: Collect the endpoints
       ansible.builtin.set_fact:
         _endpoints: >-
-          {{ ((_catalog.stdout | from_json | map(attribute='URL') | list) +
-              (_extra_urls | default([]))) | unique }}
+          {{ ((_catalog.stdout | from_json | rejectattr('Service Type', 'in', _external_types) |
+               map(attribute='URL') | list) + (_extra_urls | default([]))) | unique }}
+      vars:
+        # With Swift disabled in the CR, object-store is registered by the Ceph RGW
+        # deployment and served outside the cluster, so there is no Route or Service.
+        _external_types: >-
+          {{ [] if _res.results[4].resources[0].spec.swift.enabled | default(true) | bool
+             else ['object-store'] }}
 
     - name: Get the CA bundle of the control plane
       no_log: "{{ cifmw_nolog | default(true) | bool }}"
