@@ -118,7 +118,24 @@
       - "{{ cifmw_kustomize_deploy_kustomizations_dest_dir }}/openstack.yaml"
       - "{{ cifmw_kustomize_deploy_olm_dest_file }}"
     _crs_to_delete: "{{ _operators_crs }}"
-  ansible.builtin.import_tasks: cleanup_crs.yaml
+    # Fail fast so the force-drain safety net below kicks in quickly instead
+    # of burning the full default timeout on an already wedged namespace.
+    cifmw_cleanup_openstack_crs_wait_timeout: "{{ cifmw_cleanup_openstack_operators_wait_timeout }}"
+    cifmw_cleanup_openstack_crs_retries: 1
+  block:
+    - name: Remove operator CRs and the OpenStack namespace
+      ansible.builtin.include_tasks: cleanup_crs.yaml
+  rescue:
+    # Deleting the OpenStack namespace stamps a deletionTimestamp on everything
+    # inside it. If some CRs are stuck on finalizers whose operators are
+    # already gone, the namespace hangs in "Terminating" forever; strip the
+    # leftover finalizers and retry. Only reached on a failed teardown, so the
+    # happy path pays no extra cost.
+    - name: Force-drain the stuck OpenStack namespace
+      ansible.builtin.include_tasks: force_drain_namespace.yaml
+
+    - name: Retry removing operator CRs and the OpenStack namespace
+      ansible.builtin.include_tasks: cleanup_crs.yaml
 
 - name: Get artifacts scripts
   ansible.builtin.find:

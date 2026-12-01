@@ -1,0 +1,79 @@
+---
+# Last-resort teardown helper: the OpenStack namespace can stay stuck in
+# "Terminating" forever when CRs still hold finalizers and the operators that
+# would clear them are already (being) removed. The per-kind finalizer removal
+# in `wait_and_cleanup_resource.yaml` only covers the top-level CRs
+# (OpenStackControlPlane, dataplane, RabbitmqCluster); their children
+# (keystone*, nova*, galera, mariadbaccount, keystoneendpoint, ...) and core
+# resources that carry OpenStack finalizers (secrets, configmaps, services) can
+# be orphaned, and nothing removes their finalizers any more.
+#
+# This task is reached from a rescue block that covers the whole operator
+# cleanup, so it only force-drains a namespace that is already terminating;
+# any other failure must keep propagating instead of destroying live resources.
+- name: Force-drain the stuck OpenStack namespace
+  ansible.builtin.shell: |
+    set -u -o pipefail
+    oc() {
+      if [ -n "${CTX:-}" ]; then set -- --context "$CTX" "$@"; fi
+      if [ -n "${TOKEN:-}" ]; then set -- --token "$TOKEN" "$@"; fi
+      command oc "$@"
+    }
+
+    echo "$NS" | grep -Eq '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$' || {
+      echo "invalid namespace name: $NS" >&2
+      exit 2
+    }
+
+    if ! phase=$(oc get namespace "$NS" -o jsonpath='{.status.phase}' 2>&1); then
+      echo "cannot read namespace $NS: $phase" >&2
+      exit 1
+    fi
+    if [ "$phase" != "Terminating" ]; then
+      echo "namespace $NS is not Terminating (phase=$phase); not force-draining" >&2
+      exit 1
+    fi
+
+    oc delete namespace "$NS" --wait=false --ignore-not-found >/dev/null 2>&1 || true
+    resources=$(oc api-resources --verbs=list --namespaced -o name) || {
+      echo "cannot list namespaced resources" >&2
+      exit 1
+    }
+
+    deadline=$(( $(date +%s) + TIMEOUT ))
+    next_patch=0
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      now=$(date +%s)
+      if [ "$now" -ge "$next_patch" ]; then
+        for resource in $resources; do
+          oc patch "$resource" -n "$NS" --all --type=merge \
+            -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+        done
+        next_patch=$(( now + 30 ))
+      fi
+      if query=$(oc get namespace "$NS" -o name 2>&1); then
+        sleep 5
+        continue
+      fi
+      case "$query" in
+        *NotFound*) exit 0 ;;
+        *)
+          echo "cannot read namespace $NS: $query" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    echo "namespace $NS still Terminating after ${TIMEOUT}s; remaining content:" >&2
+    oc get namespace "$NS" \
+      -o jsonpath='{range .status.conditions[?(@.type=="NamespaceContentRemaining")]}{.message}{"\n"}{end}' >&2 || true
+    oc get namespace "$NS" \
+      -o jsonpath='{range .status.conditions[?(@.type=="NamespaceFinalizersRemaining")]}{.message}{"\n"}{end}' >&2 || true
+    exit 1
+  environment:
+    KUBECONFIG: "{{ cifmw_openshift_kubeconfig }}"
+    NS: "{{ cifmw_openstack_namespace }}"
+    CTX: "{{ cifmw_openshift_context | default('') }}"
+    TOKEN: "{{ cifmw_openshift_token | default('') }}"
+    TIMEOUT: "{{ cifmw_cleanup_openstack_force_drain_wait_timeout }}"
+  changed_when: false
