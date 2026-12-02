@@ -1,0 +1,68 @@
+---
+# Validate one cifmw_barbican_secret_stores entry (loop_var: store).
+# Updates _bss_store_ids, type counts, and collected effective
+# clientDataPath values (explicit or per-provider defaults).
+#
+# default('', true) folds YAML null (id:, provider:) to '' so asserts
+# fail with their message instead of "NoneType has no len()".
+
+- name: Require id and type on store entry
+  ansible.builtin.assert:
+    that:
+      - store.id | default('', true) | length > 0
+      - store.type | default('', true) in ['simple_crypto', 'kmip', 'pkcs11']
+    fail_msg: >-
+      Each store needs id and type in {simple_crypto, kmip, pkcs11}. Got: {{ store }}
+
+- name: Resolve provider for {{ store.id }}
+  ansible.builtin.set_fact:
+    _bss_provider: >-
+      {{ store.provider | default('', true)
+         or ('software' if store.type == 'simple_crypto' else '') }}
+
+- name: Require provider for non-software stores
+  ansible.builtin.assert:
+    that:
+      - _bss_provider | default('', true) | length > 0
+    fail_msg: >-
+      Store {{ store.id }} (type={{ store.type }}) needs provider
+      (e.g. fortanix, luna, proteccio).
+
+- name: Check provider is known and consistent with type
+  vars:
+    _allowed:
+      simple_crypto: ['software']
+      kmip: ['fortanix']
+      pkcs11: ['luna', 'proteccio']
+  ansible.builtin.assert:
+    that:
+      - _bss_provider in _allowed[store.type]
+    fail_msg: >-
+      Store {{ store.id }}: provider={{ _bss_provider }} is not valid for
+      type={{ store.type }} (allowed: {{ _allowed[store.type] }}).
+
+- name: Record store id
+  ansible.builtin.set_fact:
+    _bss_store_ids: "{{ _bss_store_ids + [store.id] }}"
+
+- name: Count kmip instances
+  when: store.type == 'kmip'
+  ansible.builtin.set_fact:
+    _bss_kmip_count: "{{ (_bss_kmip_count | int) + 1 }}"
+
+- name: Count pkcs11 instances
+  when: store.type == 'pkcs11'
+  ansible.builtin.set_fact:
+    _bss_pkcs11_count: "{{ (_bss_pkcs11_count | int) + 1 }}"
+
+- name: Collect effective clientDataPath for {{ store.id }}
+  # Effective path = explicit value or the per-provider default from
+  # defaults.yml (single source, shared with prepare/*.yml). Software
+  # stores carry no client data and contribute nothing.
+  vars:
+    _bss_client_data_path: >-
+      {{ store.client_data_path | default('', true)
+         or _bss_client_data_path_defaults[_bss_provider] | default('', true) }}
+  ansible.builtin.set_fact:
+    _bss_client_data_paths: "{{ _bss_client_data_paths + [_bss_client_data_path] }}"
+  when: _bss_client_data_path | length > 0
