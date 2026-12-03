@@ -477,6 +477,7 @@ def mask_file(path) -> bool:
     """
     Create temporary file, replace sensitive string with masked,
     then replace the tmp file with original.
+    The original file mode is kept, so scripts stay executable.
     Unlink temp file when failure.
     """
 
@@ -487,6 +488,8 @@ def mask_file(path) -> bool:
         with file_path.open("r", encoding="utf-8") as infile:
             with temp_path.open("w", encoding="utf-8") as outfile:
                 changed = mask_log_file_lines(infile, outfile, changed)
+        if changed:
+            temp_path.chmod(file_path.stat().st_mode & 0o7777)
         replace_file(temp_path, file_path, changed)
         return changed
     except FileNotFoundError:
