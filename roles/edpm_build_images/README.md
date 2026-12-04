@@ -41,7 +41,7 @@ playbook performs the normal bare-metal inventory and SSH setup, then starts
 the existing controller-local `deploy-edpm.yml` execution. Before preparing
 the control plane, that execution calls the `edpm_deploy_baremetal` role's
 `configure_registry.yml` entry point, which uses `registry_deploy` to configure
-CRC trust. No separate packaging or registry Ansible subprocess is launched.
+CRC trust. No separate packaging or registry Ansible process is launched.
 CRC DNS and private keys stay on the controller; API calls run there and only
 CRI-O configuration is delegated to CRC using its existing SSH inventory.
 This step is enabled only for consumer jobs through
