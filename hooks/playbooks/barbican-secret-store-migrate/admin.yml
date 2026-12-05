@@ -1,0 +1,54 @@
+---
+# Run barbican-manage secret migrate in the API pod.
+#
+# Operator CLI: reads barbican.conf / DB in-process and calls
+# rewrap_secret. No Keystone token or HTTP to Barbican.
+#
+# Expects: cifmw_barbican_migrate_api_exec, *_admin_store_id,
+# *_admin_secret_id, optional *_admin_dry_run.
+#
+# barbican-manage exits 0 on --dry-run even when the run reports
+# failures (dry-run is advisory by design), so also assert failed=0
+# from the Summary line. The error file is per case: every scenario
+# shares the API pod and barbican-manage only (re)writes the file when
+# a run has failures, so a shared name would leave stale records from
+# earlier cases behind.
+
+- name: "barbican-manage secret migrate ({{ cifmw_barbican_migrate_case }})"
+  ansible.builtin.command:
+    argv: "{{ _manage_argv }}"
+  vars:
+    _manage_argv: "{{
+      cifmw_barbican_migrate_api_exec
+      + [
+          'barbican-manage', 'secret', 'migrate',
+          '--dest-store-id', cifmw_barbican_migrate_admin_store_id,
+          '--secret-id', cifmw_barbican_migrate_admin_secret_id,
+          '--error-file',
+          '/tmp/cifmw-barbican-migrate-'
+          ~ cifmw_barbican_migrate_case ~ '-errors.jsonl',
+        ]
+      + (
+          ['--dry-run']
+          if (cifmw_barbican_migrate_admin_dry_run | default(false) | bool)
+          else []
+        )
+    }}"
+  register: _migrate_admin
+  changed_when: false
+
+- name: "Assert no migrate failures ({{ cifmw_barbican_migrate_case }})"
+  vars:
+    _migrate_summary_lines: >-
+      {{ _migrate_admin.stdout_lines
+         | select('search', '^Summary: ') | list }}
+  ansible.builtin.assert:
+    that:
+      - _migrate_summary_lines | length == 1
+      - "'failed=0' in _migrate_summary_lines[0]"
+    fail_msg: >-
+      {{ cifmw_barbican_migrate_case }}: expected one Summary line with
+      failed=0 (dry-run exits 0 even when it reports failures). Got:
+      {{ _migrate_summary_lines | join(' ') if _migrate_summary_lines
+         else '(no summary line)' }};
+      stderr={{ _migrate_admin.stderr }}
