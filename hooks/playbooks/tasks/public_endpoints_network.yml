@@ -1,0 +1,57 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+# Read the publicapi network and the router from the networking environment
+# definition (the cifmw_networking_mapper_definition of the reproducer scenario
+# is the one place that defines them). Sets _public_endpoints_subnet,
+# _public_endpoints_gateway, _public_endpoints_router_address,
+# _public_endpoints_vlan_id and _public_endpoints_mtu. Included by the
+# public_endpoints_* hooks. Each value can still be forced with the matching
+# cifmw_public_endpoints_* parameter of the hook.
+
+- name: Load the networking environment definition
+  ansible.builtin.include_role:
+    name: networking_mapper
+    tasks_from: load_env_definition.yml
+
+# With cifmw_run_id the VM is named router-<run id>-0 instead of router-0.
+- name: Assert the publicapi network and the router are defined
+  vars:
+    _public_endpoints_router_name: >-
+      {{
+        cifmw_networking_env_definition.instances | default({}) |
+        select('match', '^router-') | first | default('')
+      }}
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - cifmw_networking_env_definition is defined
+      - cifmw_networking_env_definition.networks.publicapi is defined
+      - _public_endpoints_router_name | length > 0
+    fail_msg: >-
+      The networking environment definition needs the publicapi network and
+      a router instance, see scenarios/reproducers/va-hci-public-lb.yml.
+
+- name: Set the publicapi network facts
+  vars:
+    _net: "{{ cifmw_networking_env_definition.networks.publicapi }}"
+    _router: "{{ cifmw_networking_env_definition.instances[cifmw_networking_env_definition.instances | select('match', '^router-') | first].networks }}"
+  ansible.builtin.set_fact:
+    _public_endpoints_subnet: "{{ cifmw_public_endpoints_subnet | default(_net.network_v4) }}"
+    _public_endpoints_gateway: "{{ cifmw_public_endpoints_gateway | default(_router.publicapi.ip_v4) }}"
+    _public_endpoints_router_address: "{{ cifmw_public_endpoints_router_address | default(_router.ctlplane.ip_v4) }}"
+    _public_endpoints_vlan_id: "{{ cifmw_public_endpoints_router_vlan_id | default(_net.vlan_id) }}"
+    _public_endpoints_mtu: "{{ cifmw_public_endpoints_router_vlan_mtu | default(_net.mtu) }}"

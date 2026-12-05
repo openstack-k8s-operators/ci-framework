@@ -1,0 +1,163 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+# For public endpoints served by MetalLB LoadBalancer Services on the publicapi
+# network. Make the publicapi network reachable from controller-0 through the router VM
+# (router-0 of the reproducer scenario that adds it): enable IP forwarding on
+# the router and add a route to the publicapi subnet via it on this host. Run it as a
+# post_infra hook. The router VM only gets its ctlplane address from DHCP, so the
+# publicapi VLAN interface (the gateway of the subnet) is created here too.
+#
+# Parameters:
+#   The network values are read from the networking environment definition (publicapi
+#   network and router-0), see tasks/public_endpoints_network.yml. The parameters
+#   below force a value instead:
+#   cifmw_public_endpoints_router_address: ctlplane address of the router
+#   cifmw_public_endpoints_router_user / _ssh_key: SSH user (zuul) and key (~/.ssh/id_cifw)
+#   cifmw_public_endpoints_subnet: the publicapi subnet
+#   cifmw_public_endpoints_router_vlan_id / _vlan_mtu: VLAN id and MTU of the publicapi network
+#   cifmw_public_endpoints_gateway: gateway address of the subnet, set on the router
+#   cifmw_public_endpoints_router_vlan_parent: parent interface of the VLAN (eth0)
+
+- name: Register the router
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Read the publicapi network and the router
+      ansible.builtin.include_tasks: tasks/public_endpoints_network.yml
+
+    - name: Add the router to the inventory
+      ansible.builtin.add_host:
+        name: public-endpoints-router
+        ansible_host: "{{ _public_endpoints_router_address }}"
+        ansible_user: "{{ cifmw_public_endpoints_router_user | default('zuul') }}"
+        ansible_ssh_private_key_file: "{{ cifmw_public_endpoints_router_ssh_key | default('~/.ssh/id_cifw') }}"
+        ansible_ssh_common_args: -o StrictHostKeyChecking=accept-new
+
+- name: Enable IP forwarding on the router
+  hosts: public-endpoints-router
+  gather_facts: false
+  become: true
+  vars:
+    _vlan_id: "{{ hostvars['localhost']['_public_endpoints_vlan_id'] }}"
+    _vlan_mtu: "{{ hostvars['localhost']['_public_endpoints_mtu'] }}"
+    _vlan_parent: "{{ cifmw_public_endpoints_router_vlan_parent | default('eth0') }}"
+    _vlan_address: >-
+      {{ hostvars['localhost']['_public_endpoints_gateway'] }}/{{
+      hostvars['localhost']['_public_endpoints_subnet'] | split('/') | last }}
+  tasks:
+    - name: Wait for the router to be reachable
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    # Idempotent: creates the connection, or updates it when the address, MTU or
+    # VLAN id changed. The module does not apply the change to the live interface.
+    - name: Configure the publicapi VLAN interface
+      register: _publicapi_con
+      community.general.nmcli:
+        conn_name: publicapi
+        type: vlan
+        ifname: "{{ _vlan_parent }}.{{ _vlan_id }}"
+        vlandev: "{{ _vlan_parent }}"
+        vlanid: "{{ _vlan_id }}"
+        ip4: "{{ _vlan_address }}"
+        mtu: "{{ _vlan_mtu }}"
+        method6: disabled
+        autoconnect: true
+        conn_reload: true
+        state: present
+
+    - name: Activate the publicapi connection
+      when: _publicapi_con is changed
+      ansible.builtin.command: nmcli connection up publicapi
+      changed_when: true
+
+    - name: Enable IPv4 forwarding
+      ansible.posix.sysctl:
+        name: net.ipv4.ip_forward
+        value: "1"
+        sysctl_file: /etc/sysctl.d/99-router.conf
+        reload: true
+
+- name: Route the publicapi network through the router
+  hosts: localhost
+  gather_facts: false
+  become: true
+  vars:
+    _router: "{{ _public_endpoints_router_address }}"
+    _subnet: "{{ _public_endpoints_subnet }}"
+  tasks:
+    - name: Route the publicapi network
+      block:
+        - name: Get the interface that reaches the router
+          register: _route_get
+          changed_when: false
+          ansible.builtin.command: ip -j route get {{ _router }}
+
+        - name: Store the interface that reaches the router
+          ansible.builtin.set_fact:
+            _router_dev: "{{ (_route_get.stdout | from_json)[0].dev }}"
+
+        - name: Get the NetworkManager connection of that interface
+          register: _nm_con
+          changed_when: false
+          ansible.builtin.command: nmcli -g GENERAL.CONNECTION device show {{ _router_dev }}
+
+        - name: Assert the interface is managed by NetworkManager
+          ansible.builtin.assert:
+            quiet: true
+            that: _nm_con.stdout | trim not in ['', '--']
+
+        - name: Get the static routes of the connection
+          register: _nm_routes
+          changed_when: false
+          ansible.builtin.command:
+            argv: [nmcli, -g, ipv4.routes, connection, show, "{{ _nm_con.stdout | trim }}"]
+
+        # Kept in the connection, so it survives a reboot or a NetworkManager re-apply.
+        # nmcli is used here and not community.general.nmcli: the connection is the one
+        # that reaches the router, found at runtime, so its type is not known and the
+        # module requires one. The regex on the existing routes keeps the task idempotent.
+        # nmcli prints routes as 'dst,nh,mt' or '{ ip = dst, nh = nh, mt = mt }'.
+        - name: Persist the publicapi route in the connection
+          when: not (_nm_routes.stdout | regex_search(_route_regex))
+          vars:
+            _route_regex: "{{ _subnet | regex_escape }}\\s*,\\s*(nh\\s*=\\s*)?{{ _router | regex_escape }}(?!\\d)"
+          ansible.builtin.command:
+            argv: [nmcli, connection, modify, "{{ _nm_con.stdout | trim }}", +ipv4.routes, "{{ _subnet }} {{ _router }}"]
+          changed_when: true
+
+        - name: Get the live publicapi route
+          register: _live_route
+          changed_when: false
+          ansible.builtin.command: ip route show {{ _subnet }}
+
+        - name: Apply the connection to install the route
+          when: _router not in _live_route.stdout
+          ansible.builtin.command: nmcli device reapply {{ _router_dev }}
+          changed_when: true
+      rescue:
+        - name: Show the router routing state
+          ansible.builtin.debug:
+            msg:
+              router: "{{ _router }}"
+              subnet: "{{ _subnet }}"
+              interface: "{{ _router_dev | default('unknown') }}"
+              connection: "{{ _nm_con.stdout | default('unknown') | trim }}"
+
+        - name: Fail the router routing
+          ansible.builtin.fail:
+            msg: Could not route {{ _subnet }} through the router {{ _router }}, see the state above.
