@@ -1,0 +1,51 @@
+---
+# Prepare the persistent SSH access used across the multinode CI: generate
+# the id_cifw keypair on the controller and authorize the public key on all
+# the nodes. Extracted from multinode-customizations.yml so that pre-runs
+# (such as the Konflux registry mirror injection on the RHOSO ITUP
+# component bases) can reach the CRC node before the main phase; the
+# network-info dependent customizations stay in multinode-customizations,
+# which runs after the VXLAN overlay wrote /etc/ci/env/networking-info.yml.
+- name: "Prepare the controller SSH key"
+  hosts: controller
+  tasks:
+    - name: Ensure we know compute host keys
+      ansible.builtin.shell:
+        cmd: |
+          ssh-keyscan {{ hostvars[item].ansible_host }} >> ~/.ssh/known_hosts
+      loop: >-
+        {{
+          hostvars | dict2items |
+          selectattr("value.ansible_host", "defined") |
+          map(attribute="key")
+        }}
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Generate an ssh keypair
+      ansible.builtin.command:
+        cmd: ssh-keygen -t ecdsa -f {{ ansible_user_dir }}/.ssh/id_cifw -P ''
+        creates: "{{ ansible_user_dir }}/.ssh/id_cifw"
+
+    - name: Get public key
+      register: pub_key_slurp
+      ansible.builtin.slurp:
+        path: "{{ ansible_user_dir }}/.ssh/id_cifw.pub"
+
+    - name: Register pub key as a fact
+      ansible.builtin.set_fact:
+        persistent_ssh_key: "{{ pub_key_slurp['content'] | b64decode }}"
+
+- name: "Ensure persistent SSH access"
+  hosts: all
+  tasks:
+    - name: Inject key in ansible_user
+      ansible.posix.authorized_key:
+        user: "{{ ansible_user }}"
+        key: "{{ hostvars['controller']['persistent_ssh_key'] }}"
+
+    - name: Inject key in root
+      become: true
+      ansible.posix.authorized_key:
+        user: "root"
+        key: "{{ hostvars['controller']['persistent_ssh_key'] }}"
