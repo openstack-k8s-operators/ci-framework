@@ -29,25 +29,34 @@
         (cifmw_edpm_build_images_bootc | default(false) | bool)
       ansible.builtin.import_tasks: "{{ playbook_dir }}/../edpm_build_images/content_provider_tasks.yml"
 
-    - name: Set var for cifmw_operator_build_operators var
-      # It handles the case of setting image_base for
-      # openstack-ansibleee-operator and openstack-operator project
-      # for openstack-ansibleee-operator, it will return openstack-ansibleee
-      # and for openstack-operator, openstack will be returned
+    - name: Build operators for matching GitHub pull requests
       when:
         - zuul is defined
         - "'project' in zuul"
         - "'short_name' in zuul.project"
-      ansible.builtin.set_fact:
-        cifmw_operator_build_operators:
-          - name: "openstack-operator"
-            src: "~/src/github.com/{{ cifmw_operator_build_org }}/openstack-operator"
-            image_base: >-
-              {{ zuul.project.short_name | split('-') | reject('search','operator') | join('-') }}
+        - zuul.build_refs is defined
+        # Set the image base for GitHub pull requests on projects ending in -operator.
+        # A build can include refs from several projects, so require the repository
+        # in the PR's change_url to match zuul.project.short_name.
+        - zuul.project.short_name is search('-operator$')
+        - >-
+          zuul.build_refs
+          | selectattr('change_url', 'defined')
+          | selectattr('change_url', 'match',
+              '^https://github[.]com/[^/]+/' ~ (zuul.project.short_name | regex_escape) ~ '/pull/[0-9]+/?$')
+          | list | length > 0
+      block:
+        - name: Set the operator image base
+          ansible.builtin.set_fact:
+            cifmw_operator_build_operators:
+              - name: "openstack-operator"
+                src: "~/src/github.com/{{ cifmw_operator_build_org }}/openstack-operator"
+                image_base: >-
+                  {{ zuul.project.short_name | split('-') | reject('search','operator') | join('-') }}
 
-    - name: Build Operators
-      ansible.builtin.include_role:
-        name: operator_build
+        - name: Build Operators
+          ansible.builtin.include_role:
+            name: operator_build
 
     - name: Get the containers list from container registry
       ansible.builtin.uri:
