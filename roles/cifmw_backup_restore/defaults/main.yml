@@ -72,13 +72,30 @@ cifmw_backup_restore_bmh_namespace: "{{ cifmw_backup_restore_namespace }}"
 
 # Restore
 # cifmw_backup_restore_backup_timestamp: REQUIRED for restore (e.g., 20260311-081234)
-cifmw_backup_restore_restore_timeout: 900
+# The PVC restore waits for every DataDownload of the backup. node-agent processes
+# them serially per node and each waits up to the DataDownload operationTimeout
+# (10m by default), so a few PVCs per node can add up quickly. Keep this well
+# above (operationTimeout x PVCs per node).
+cifmw_backup_restore_restore_timeout: 3600
 cifmw_backup_restore_edpm_deploy_timeout: 40m
 cifmw_backup_restore_infra_ready_timeout: 20m
 cifmw_backup_restore_ctlplane_ready_timeout: 30m
 cifmw_backup_restore_strict_restore: true
 cifmw_backup_restore_restore_content: data
-cifmw_backup_restore_pin_pvcs: false
+# Bind restored PVCs to their original nodes for WaitForFirstConsumer storage
+# classes (LVMS/topolvm, etc.) with placeholder Deployments. This is the
+# supported way to restore volume placement: the pinning pod supplies the
+# consumer that sets volume.kubernetes.io/selected-node, and each volume stays on
+# the node it was bound to in the backup, preserving the placement that the HA
+# anti-affinity of Galera, RabbitMQ and the other services depends on. Do not
+# replace it with cifmw_openshift_adp_ignore_delay_binding: that scatters the
+# volumes across arbitrary nodes and is mutually exclusive with pinning (an
+# early bound PVC aborts the DataDownload with "Target PVC has already been
+# bound").
+cifmw_backup_restore_pin_pvcs: true
+# Image used by the pinning pods; it only has to run and stay alive. Override it
+# with a mirrored copy when registry.k8s.io is not reachable.
+cifmw_backup_restore_pin_pvcs_image: registry.k8s.io/pause:3.9
 cifmw_backup_restore_restart_nova: true
 
 # Post-restore service readiness
