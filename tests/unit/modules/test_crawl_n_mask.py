@@ -1,4 +1,6 @@
 import os
+import random
+import string
 import tempfile
 from unittest.mock import MagicMock, patch
 
@@ -270,3 +272,193 @@ class TestCrawlNMask:
             # Clean up
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
+
+
+POD_LOG_PREFIX = "2026-11-11T03:44:20.730506648+00:00 stderr F "
+
+
+def make_secret(length, seed=None):
+    rng = random.Random(seed)
+    return "".join(rng.choices(string.ascii_letters + string.digits, k=length))
+
+
+def write_lines(lines):
+    with tempfile.NamedTemporaryFile(
+        mode="w", delete=False, suffix=".log", encoding="utf-8"
+    ) as f:
+        f.write("\n".join(lines) + "\n")
+        return f.name
+
+
+def mask_with_secrets(path, secret):
+    """Run mask_file on path with the chunk list built from secret."""
+    chunks = cnm.build_chunks([secret])
+    old = cnm._SECRET_CHUNKS
+    cnm._SECRET_CHUNKS = chunks
+    try:
+        changed = cnm.mask_file(path)
+    finally:
+        cnm._SECRET_CHUNKS = old
+    return changed
+
+
+class TestBuildChunks:
+    def test_chunk_count_and_size(self):
+        secret = make_secret(64, seed=1)
+        chunks = cnm.build_chunks([secret])
+        # (64 - 10) // 2 + 1 full chunks + tail (deduped via the set)
+        assert 25 <= len(chunks) <= 30
+        assert all(len(chunk) == 10 for chunk in chunks)
+        assert all(isinstance(chunk, str) for chunk in chunks)
+
+    def test_short_secret_is_single_literal(self):
+        assert cnm.build_chunks(["shortsecret"]) == ["shortsecret"]
+
+    def test_empty_and_invalid_entries_skipped(self):
+        assert cnm.build_chunks([]) == []
+        assert cnm.build_chunks(["", "   ", None]) == []
+
+    def test_chunk_budget_respected(self):
+        secret = make_secret(4000, seed=2)
+        assert len(cnm.build_chunks([secret])) <= cnm.MAX_TOTAL_CHUNKS + 1
+
+    def test_tail_chunk_indexed(self):
+        secret = make_secret(64, seed=3)
+        assert secret[-cnm.CHUNK_LEN :] in cnm.build_chunks([secret])
+
+    def test_no_secrets_means_no_chunks(self):
+        assert cnm.build_chunks([]) == []
+
+
+class TestSecretLineRedaction:
+    def test_incident_style_wrapped_secret_lines_redacted(self):
+        secret = make_secret(108, seed=7)
+        third = len(secret) // 3
+        fragments = [secret[:third], secret[third : 2 * third], secret[2 * third :]]
+        path = write_lines(
+            [f"noise before {i}" for i in range(25)]
+            + [POD_LOG_PREFIX + f for f in fragments]
+            + [f"noise after {i}" for i in range(25)]
+        )
+        try:
+            assert mask_with_secrets(path, secret)
+            lines = open(path).read().splitlines()
+            marker = cnm.REDACTION_LINE.strip()
+            redacted = [i for i, l in enumerate(lines) if l.strip() == marker]
+            # only the three lines holding fragments are redacted
+            assert redacted == [25, 26, 27]
+            # no fragment of the secret survives
+            content = "\n".join(lines)
+            for fragment in fragments:
+                assert fragment not in content
+            # surrounding noise lines are untouched
+            assert lines[24] == "noise before 24"
+            assert lines[28] == "noise after 0"
+        finally:
+            os.unlink(path)
+
+    def test_full_secret_on_one_line_redacted(self):
+        secret = make_secret(80, seed=10)
+        path = write_lines(
+            [f"header line {i}" for i in range(5)] + [POD_LOG_PREFIX + secret]
+        )
+        try:
+            assert mask_with_secrets(path, secret)
+            content = open(path).read()
+            assert secret not in content
+            assert cnm.REDACTION_LINE.strip() in content
+        finally:
+            os.unlink(path)
+
+    def test_single_chunk_hit_redacts_the_line(self):
+        secret = make_secret(60, seed=8)
+        # a lone 10-char chunk (e.g. colliding with a hash) still redacts
+        chunk = secret[10:20]
+        path = write_lines(["harmless line", f"found {chunk} here", "another line"])
+        try:
+            assert mask_with_secrets(path, secret)
+            lines = open(path).read().splitlines()
+            assert lines[0] == "harmless line"
+            assert lines[1] == cnm.REDACTION_LINE.strip()
+            assert lines[2] == "another line"
+        finally:
+            os.unlink(path)
+
+    def test_no_chunks_leak_into_output(self):
+        secret = make_secret(60, seed=13)
+        path = write_lines([POD_LOG_PREFIX + secret, "plain line"])
+        try:
+            mask_with_secrets(path, secret)
+            content = open(path).read()
+            for chunk in cnm.build_chunks([secret]):
+                assert chunk not in content
+        finally:
+            os.unlink(path)
+
+    def test_pattern_masking_still_applied_on_other_lines(self):
+        secret = make_secret(60, seed=14)
+        path = write_lines([POD_LOG_PREFIX + secret, "admin_password: SuperSecret123"])
+        try:
+            mask_with_secrets(path, secret)
+            content = open(path).read()
+            assert cnm.REDACTION_LINE.strip() in content
+            assert "SuperSecret123" not in content
+            assert "**********" in content
+        finally:
+            os.unlink(path)
+
+    def test_no_secrets_leaves_behavior_unchanged(self):
+        path = write_lines(["admin_password: SuperSecret123", "plain"])
+        try:
+            old = cnm._SECRET_CHUNKS
+            cnm._SECRET_CHUNKS = None
+            try:
+                changed = cnm.mask_file(path)
+            finally:
+                cnm._SECRET_CHUNKS = old
+            content = open(path).read()
+            assert changed
+            assert "SuperSecret123" not in content
+            assert "plain" in content
+        finally:
+            os.unlink(path)
+
+
+class TestDetectionProperty:
+    @pytest.mark.parametrize("seed", range(20))
+    def test_random_split_fragments_always_detected(self, seed):
+        """Any line holding >= 12 consecutive secret chars is redacted."""
+        rng = random.Random(seed)
+        secret = make_secret(rng.randint(60, 200), seed=seed + 100)
+        fragments = []
+        pos = 0
+        while pos < len(secret):
+            frag_len = rng.randint(12, 40)
+            fragments.append(secret[pos : pos + frag_len])
+            pos += frag_len
+        # merge a tiny trailing remainder so every fragment is >= 12 chars
+        if len(fragments) > 1 and len(fragments[-1]) < 12:
+            fragments[-2] += fragments[-1]
+            fragments.pop()
+        insert_at = rng.randint(5, 15)
+        lines = []
+        for i in range(60):
+            if insert_at <= i < insert_at + len(fragments):
+                lines.append(POD_LOG_PREFIX + fragments[i - insert_at])
+            else:
+                lines.append(
+                    f"noise {i} sha256:{make_secret(64, seed=seed * 1000 + i + 9999)}"
+                )
+        path = write_lines(lines)
+        try:
+            assert mask_with_secrets(path, secret)
+            content = open(path).read()
+            for fragment in fragments:
+                assert fragment not in content
+            # every fragment line was redacted
+            lines_after = content.splitlines()
+            marker = cnm.REDACTION_LINE.strip()
+            for i in range(insert_at, insert_at + len(fragments)):
+                assert lines_after[i].strip() == marker
+        finally:
+            os.unlink(path)

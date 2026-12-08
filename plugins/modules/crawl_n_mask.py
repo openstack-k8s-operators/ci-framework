@@ -9,6 +9,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+# TODO:
+# - [ ] Find the fastest way possible for the redaction
+# - [ ] Add strict mode (redact entire file if secret match found)
+# - [ ] If error during masking of a file -> redact entire file
+# - [ ] Handle UTF-8 decoding / encoding correctly
+# - [ ] Set ignore_errors: true
+
 DOCUMENTATION = r"""
 ---
 module: crawl_n_mask
@@ -36,6 +43,22 @@ options:
         required: false
         default: False
         type: bool
+    secrets:
+        description:
+            - List of known secret values to look for, even when they are
+              split across multiple lines (for example by log line wrapping
+              or by container log prefixes).
+            - Every line holding a fragment of one of these secrets is
+              replaced with a redaction marker.
+            - Secret values are never logged, echoed or included in the
+              module result.
+            - Pass variable names at the role level
+              (cifmw_artifacts_mask_secret_vars), never literal values in
+              committed configuration.
+        required: false
+        default: []
+        type: list
+        elements: str
 
 author:
     - Amartya Sinha (@amartyasinha)
@@ -54,6 +77,13 @@ EXAMPLES = r"""
 - name: Mask application.log
   cifmw.general.crawl_n_mask:
     path: /var/log/application.log
+
+- name: Mask a known API key, even when wrapped across log lines
+  cifmw.general.crawl_n_mask:
+    path: /home/zuul/logs
+    isdir: true
+    secrets:
+      - "{{ llm_credentials.api_key }}"
 """
 
 RETURN = r"""
@@ -347,12 +377,71 @@ LOG_PATTERNS = {
 # Available CPU-1, Max 8
 NUM_WORKERS = min(cpu_count() - 1, 8)
 
+# --- Known-secret (value based) masking --------------------------------
+#
+# Secrets passed via the `secrets` parameter are split into overlapping
+# chunks which are looked for on every line, next to the regular pattern
+# masking. A line holding any chunk of a known secret is replaced with a
+# redaction marker. Chunking with an overlap makes the check survive
+# secrets that were split across multiple lines by log wrapping or by
+# container log prefixes: any run of >= 11 consecutive secret characters
+# contains at least one full chunk.
+CHUNK_LEN = 10
+STRIDE = 2
+MIN_SECRET_LENGTH = 20
+MAX_TOTAL_CHUNKS = 500
+REDACTION_LINE = "*** LINE REDACTED: known secret fragment ***\n"
+
+# Process-wide chunk list, set in run_module and in the multiprocessing
+# pool initializer. None when no secrets were passed.
+_SECRET_CHUNKS = None
+
+
+def _init_pool(secret_chunks):
+    """Initialize the known-secret chunks in a Pool worker process."""
+    global _SECRET_CHUNKS
+    _SECRET_CHUNKS = secret_chunks
+
+
+def build_chunks(secrets):
+    """Split known secrets into overlapping chunks to search for.
+
+    Each secret is cut into CHUNK_LEN-sized chunks every STRIDE
+    characters, so a line wrapping split can destroy at most a few
+    chunks while any run of >= CHUNK_LEN + STRIDE + 1 consecutive
+    secret characters still holds a full chunk. The tail of each secret
+    is always indexed. Short secrets are searched for as a single
+    literal. The total number of chunks is bounded so that the per-line
+    check stays fast.
+
+    Returns a sorted list of unique chunk strings.
+    """
+    chunks = set()
+    secrets = [s for s in secrets if isinstance(s, str) and s.strip()]
+    if not secrets:
+        return []
+    per_secret_budget = max(32, MAX_TOTAL_CHUNKS // len(secrets))
+    for secret in secrets:
+        value = secret.strip()
+        if len(value) < MIN_SECRET_LENGTH:
+            # Too short to chunk meaningfully; search it as one literal.
+            chunks.add(value)
+            continue
+        stride = STRIDE
+        while (len(value) - CHUNK_LEN) // stride + 2 > per_secret_budget:
+            stride *= 2
+        for start in range(0, len(value) - CHUNK_LEN + 1, stride):
+            chunks.add(value[start : start + CHUNK_LEN])
+        # Always make the tail of the secret searchable.
+        chunks.add(value[-CHUNK_LEN:])
+    return sorted(chunks)
+
 
 def handle_walk_errors(e):
     raise e
 
 
-def crawl(module, path) -> bool:
+def crawl(module, path, secret_chunks=None) -> bool:
     """
     Crawler function which will crawl through the log directory
     and find eligible files for masking.
@@ -371,7 +460,11 @@ def crawl(module, path) -> bool:
             if not re.search(excluded_file_ext_regex, f):
                 files_to_process.append(os.path.join(root, f))
     try:
-        with Pool(processes=NUM_WORKERS) as pool:
+        with Pool(
+            processes=NUM_WORKERS,
+            initializer=_init_pool,
+            initargs=(secret_chunks,),
+        ) as pool:
             results = pool.map(mask_file, files_to_process)
     except Exception as e:
         module.fail_json(msg=f"Failed to mask files: {str(e)}")
@@ -465,6 +558,12 @@ def mask_log_file_lines(infile, outfile, changed) -> bool:
             outfile.write(line)
             continue
 
+        # Redact any line holding a chunk of a known secret
+        if _SECRET_CHUNKS and any(chunk in line for chunk in _SECRET_CHUNKS):
+            outfile.write(REDACTION_LINE)
+            changed = True
+            continue
+
         masked_line = mask_log_line(line)
         if masked_line != line:
             changed = True
@@ -508,7 +607,9 @@ def replace_file(temp_path, file_path, changed):
 def run_module():
     # define available arguments/parameters a user can pass to the module
     module_args = dict(
-        path=dict(type="path", required=True), isdir=dict(type="bool", default=False)
+        path=dict(type="path", required=True),
+        isdir=dict(type="bool", default=False),
+        secrets=dict(type="list", elements="str", default=[], no_log=True),
     )
 
     # seed the result dict in the object
@@ -529,6 +630,11 @@ def run_module():
     path = params["path"]
     isdir = params["isdir"]
 
+    # Build the known-secret chunks and make them available to the
+    # module process and (via the pool initializer) to worker processes.
+    global _SECRET_CHUNKS
+    _SECRET_CHUNKS = build_chunks(params["secrets"]) or None
+
     # validate if the path exists and no wrong value of isdir and path is
     # provided
     if not os.path.exists(path):
@@ -545,7 +651,7 @@ def run_module():
     if isdir:
         # craw through the provided directly and then
         # process eligible files individually
-        changed = crawl(module, path)
+        changed = crawl(module, path, _SECRET_CHUNKS)
 
     if not isdir and not re.search(excluded_file_ext_regex, path):
         try:
