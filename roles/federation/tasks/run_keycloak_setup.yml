@@ -239,6 +239,14 @@
     'clusterrole.rbac.authorization.k8s.io/system:openshift:scc:privileged added:'
     in _scc_assignment.stdout
 
+- name: Check whether the Keycloak route already resolves through DNS
+  ansible.builtin.command:
+    cmd: >-
+      getent hosts keycloak-{{ cifmw_federation_keycloak_namespace }}.{{ cifmw_federation_domain }}
+  register: _federation_keycloak_dns
+  changed_when: false
+  failed_when: false
+
 - name: Add CRC IP address to hosts
   become: true
   ansible.builtin.blockinfile:
@@ -247,7 +255,9 @@
       {{ hostvars['crc'].ansible_host }} api.crc.testing
       {{ hostvars['crc'].ansible_host }} oauth-openshift.apps-crc.testing
       {{ hostvars['crc'].ansible_host }} keycloak-{{ cifmw_federation_keycloak_namespace }}.{{ cifmw_federation_domain }}
-  when: cifmw_federation_deploy_type == "crc"
+  when:
+    - cifmw_federation_deploy_type == "crc"
+    - _federation_keycloak_dns.rc != 0
 
 - name: Wait for SSO pod to be avalable
   ansible.builtin.uri:
