@@ -16,26 +16,57 @@
 
 # Reusable task to wait for a Velero Restore to complete.
 #
+# Data Mover restores stay in WaitingForPluginOperations* while their
+# DataDownloads run. A failed DataDownload never recovers, but the restore only
+# reports it once every other download has timed out too, so waiting for a
+# terminal phase hides the real cause behind a generic timeout. Fail fast and
+# report the offending DataDownloads instead (a warning instead of a failure
+# when cifmw_backup_restore_strict_restore is false).
+#
 # Required variables:
 #   _restore_name: Name of the Velero Restore CR
 #   _step_name: Human-readable step name for log messages
 
 - name: "Wait for restore to complete - {{ _step_name }}"
-  ansible.builtin.command:
-    cmd: >-
-      oc get restore {{ _restore_name }}
-      -n {{ cifmw_backup_restore_oadp_namespace }}
-      -o jsonpath='{.status.phase}'
-  register: _restore_phase_raw
+  # The two reads are separate `oc` calls, so this is a shell and not a
+  # `command`. It only fetches: no stderr suppression and `set -euo pipefail`,
+  # so an RBAC/API failure fails the task instead of looking like "no failed
+  # DataDownload". Parsing and the completion decision are Ansible-side (see
+  # the vars below and the facts after this task); Ansible retries a single
+  # task, so the "phase terminal OR DataDownload failed" condition has to be
+  # evaluated here rather than in two separately polled tasks.
+  ansible.builtin.shell: |
+    set -euo pipefail
+    oc get restore {{ _restore_name }} \
+      -n {{ cifmw_backup_restore_oadp_namespace }} -o jsonpath='{.status.phase}'
+    echo
+    oc get datadownload -n {{ cifmw_backup_restore_oadp_namespace }} \
+      -l velero.io/restore-name={{ _restore_name }} -o json
+  register: _restore_status
   changed_when: false
-  until: _restore_phase_raw.stdout in ["Completed", "PartiallyFailed", "Failed", "FailedValidation"]
+  vars:
+    _phase: "{{ _restore_status.stdout_lines | first | default('Unknown', true) }}"
+    _downloads: >-
+      {{ (_restore_status.stdout_lines[1:] | default([]) | join('\n') | from_json)['items'] | default([]) }}
+    _failed_downloads: >-
+      {{ _downloads | selectattr('status.phase', 'equalto', 'Failed') | list }}
+  until: >-
+    _phase in ['Completed', 'PartiallyFailed', 'Failed', 'FailedValidation']
+    or _failed_downloads | length > 0
   retries: "{{ (cifmw_backup_restore_restore_timeout | int / 10) | int }}"
   delay: 10
 
-- name: "Set restore phase fact - {{ _step_name }}"
+- name: "Set restore phase and failed DataDownloads facts - {{ _step_name }}"
   ansible.builtin.set_fact:
     _restore_phase:
-      stdout: "{{ _restore_phase_raw.stdout }}"
+      stdout: "{{ _restore_status.stdout_lines | first | default('Unknown', true) }}"
+    _restore_failed_downloads: >-
+      {{ (_restore_status.stdout_lines[1:] | default([]) | join('\n') | from_json)['items'] | default([])
+         | selectattr('status.phase', 'equalto', 'Failed') | list }}
+
+- name: "Set DataDownload failure fact - {{ _step_name }}"
+  ansible.builtin.set_fact:
+    _restore_datadownload_failed: "{{ _restore_failed_downloads | length > 0 }}"
 
 - name: "Get restore details on non-Completed phase - {{ _step_name }}"
   ansible.builtin.shell: |
@@ -46,17 +77,47 @@
     oc get restore {{ _restore_name }} -n {{ cifmw_backup_restore_oadp_namespace }} \
       -o yaml
     echo ""
+    echo "=== DataDownloads ==="
+    oc get datadownload -n {{ cifmw_backup_restore_oadp_namespace }} \
+      -l velero.io/restore-name={{ _restore_name }} \
+      -o custom-columns=PVC:.spec.targetVolume.pvc,PHASE:.status.phase,NODE:.status.acceptedByNode,MESSAGE:.status.message 2>/dev/null || true
+    echo ""
     echo "=== Velero Restore Logs ==="
     oc -n {{ cifmw_backup_restore_oadp_namespace }} exec deployment/velero -- \
       ./velero restore logs {{ _restore_name }} 2>/dev/null | tail -50 || true
   register: _restore_details
   changed_when: false
-  when: _restore_phase.stdout != "Completed"
+  when: _restore_phase.stdout != "Completed" or _restore_datadownload_failed | bool
 
 - name: "Print restore diagnostics - {{ _step_name }}"
   ansible.builtin.debug:
     msg: "{{ _restore_details.stdout_lines }}"
-  when: _restore_phase.stdout != "Completed"
+  when: _restore_phase.stdout != "Completed" or _restore_datadownload_failed | bool
+
+- name: "Fail on failed DataDownloads - {{ _step_name }}"
+  ansible.builtin.fail:
+    msg: |
+      Restore {{ _restore_name }} is in {{ _restore_phase.stdout }} but its DataDownloads failed:
+      {% for dd in _restore_failed_downloads %}
+      - {{ dd.spec.targetVolume.pvc }} ({{ dd.metadata.name }}, node {{ dd.status.acceptedByNode | default('unknown') }}): {{ dd.status.message | default('no message') }}
+      {% endfor %}
+  when:
+    - _restore_datadownload_failed | bool
+    - _restore_phase.stdout != "Completed"
+    - cifmw_backup_restore_strict_restore | bool
+
+- name: "Warn on failed DataDownloads (non-strict mode) - {{ _step_name }}"
+  ansible.builtin.debug:
+    msg: |
+      WARNING: Restore {{ _restore_name }} is in {{ _restore_phase.stdout }} and its DataDownloads failed.
+      cifmw_backup_restore_strict_restore is false, so continuing; the data of these volumes may be lost:
+      {% for dd in _restore_failed_downloads %}
+      - {{ dd.spec.targetVolume.pvc }} ({{ dd.metadata.name }}, node {{ dd.status.acceptedByNode | default('unknown') }}): {{ dd.status.message | default('no message') }}
+      {% endfor %}
+  when:
+    - _restore_datadownload_failed | bool
+    - _restore_phase.stdout != "Completed"
+    - not (cifmw_backup_restore_strict_restore | bool)
 
 - name: "Fail on Failed restore - {{ _step_name }}"
   ansible.builtin.fail:

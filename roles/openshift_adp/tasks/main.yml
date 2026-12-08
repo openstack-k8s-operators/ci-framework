@@ -137,6 +137,8 @@
           nodeAgent:
             enable: "{{ cifmw_openshift_adp_enable_node_agent | bool }}"
             uploaderType: kopia
+            restorePVC:
+              ignoreDelayBinding: "{{ cifmw_openshift_adp_ignore_delay_binding | bool }}"
         backupLocations:
           - velero:
               provider: aws
@@ -152,6 +154,25 @@
               credential:
                 name: cloud-credentials
                 key: cloud
+
+# ignoreDelayBinding is not a safe way to unblock WaitForFirstConsumer
+# restores: it lets node-agent place each volume on whichever node runs the data
+# movement pod, which breaks the required pod anti-affinity of Galera, RabbitMQ
+# and the other HA services. The supported fix is PVC pinning, which is enabled
+# by default in cifmw_backup_restore. Warn if the default is overridden, and
+# note the conflict when pinning is on too: the pinning pods bind the PVC early
+# and the DataDownload aborts with "Target PVC has already been bound".
+- name: Warn when node-agent ignoreDelayBinding is enabled
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: cifmw_openshift_adp_ignore_delay_binding is enabled. This places
+      restored WaitForFirstConsumer volumes on arbitrary nodes and breaks the
+      required pod anti-affinity of Galera, RabbitMQ and the other HA services.
+      Leave it disabled; cifmw_backup_restore_pin_pvcs restores PVCs to their
+      original nodes by default. If pinning is enabled as well, the early bound
+      PVC makes Velero abort the DataDownload with "Target PVC has already been
+      bound".
+  when: cifmw_openshift_adp_ignore_delay_binding | bool
 
 - name: Wait for Velero pod to be ready
   kubernetes.core.k8s_info:

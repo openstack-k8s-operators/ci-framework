@@ -16,99 +16,161 @@
 
 # Pin PVCs to Original Nodes
 #
-# For Data Mover restores with WaitForFirstConsumer storage (e.g., LVM/TopoLVM),
-# creates dummy Deployments with nodeSelector to bind restored PVCs to their
-# original nodes. Downloads backup metadata to extract PVC-to-node mapping
-# from PV nodeAffinity.
+# Velero Data Mover only creates the restore pod for a PVC once the claim has a
+# consumer: kube.WaitPVCConsumed() blocks until the scheduler sets the
+# volume.kubernetes.io/selected-node annotation, which for
+# WaitForFirstConsumer storage (e.g. LVMS/TopoLVM) requires a scheduled pod.
+# During a PVC-only restore no workload exists in the namespace yet, so every
+# DataDownload would hit its operationTimeout and the restore would never leave
+# WaitingForPluginOperations.
+#
+# This file creates pause Deployments with a nodeSelector matching the node the
+# PV was bound to (read from the backup's PV nodeAffinity), so the PVCs get
+# consumed and the DataDownloads can proceed. Only PVCs whose StorageClass uses
+# WaitForFirstConsumer are pinned.
 
-- name: Download backup metadata
-  ansible.builtin.shell: |
-    set -e
-    TMPDIR=$(mktemp -d)
-    REMOTE_FILE="/tmp/backup-$$.tar.gz"
-    VELERO_POD=$(oc get pods -n {{ cifmw_backup_restore_oadp_namespace }} -l deploy=velero --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
-    oc exec -n {{ cifmw_backup_restore_oadp_namespace }} ${VELERO_POD} -- rm -f ${REMOTE_FILE} >&2 || true
-    oc exec -n {{ cifmw_backup_restore_oadp_namespace }} ${VELERO_POD} -- \
-      /velero backup download {{ _pvc_backup_name }} --insecure-skip-tls-verify -o ${REMOTE_FILE} >&2
-    oc exec -n {{ cifmw_backup_restore_oadp_namespace }} ${VELERO_POD} -- cat ${REMOTE_FILE} > ${TMPDIR}/backup.tar.gz
-    oc exec -n {{ cifmw_backup_restore_oadp_namespace }} ${VELERO_POD} -- rm -f ${REMOTE_FILE} >&2
-    mkdir -p ${TMPDIR}/backup
-    tar xzf ${TMPDIR}/backup.tar.gz -C ${TMPDIR}/backup
-    echo ${TMPDIR}
-  register: _backup_download
-  changed_when: false
+- name: Pin PVCs to their original nodes
+  block:
+    # A tempfile task instead of `mktemp` inside the shell: the directory (and
+    # the backup tarball in it) must be removable in the `always` block even
+    # when the download fails, mirroring the doc's `trap ... EXIT`.
+    - name: Create work directory for backup metadata
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: cifmw-pvc-pin-
+      register: _pvc_pin_workdir
 
-- name: Extract PVC-to-node mapping from PV nodeAffinity
-  ansible.builtin.shell: |
-    set -o pipefail
-    BACKUP_DIR="{{ _backup_download.stdout }}/backup"
-    PV_DIR="${BACKUP_DIR}/resources/persistentvolumes/cluster"
-    if [ ! -d "${PV_DIR}" ]; then
-      echo "WARNING: No PV resources found in backup" >&2
-      exit 0
-    fi
-    for f in ${PV_DIR}/*.json; do
-      pvc=$(jq -r '.spec.claimRef.name // empty' "$f")
-      ns=$(jq -r '.spec.claimRef.namespace // empty' "$f")
-      node=$(jq -r '
-        .spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[]
-        | select(.key | contains("topolvm")) | .values[0]
-      ' "$f" 2>/dev/null)
-      [ -n "$pvc" ] && [ -n "$node" ] && [ "$ns" = "{{ cifmw_backup_restore_namespace }}" ] && echo "${pvc}:${node}"
-    done
-  register: _pvc_node_mapping
-  changed_when: false
+    - name: Download backup metadata
+      ansible.builtin.shell: |
+        set -e
+        WORKDIR="{{ _pvc_pin_workdir.path }}"
+        REMOTE_FILE="/tmp/backup-$$.tar.gz"
+        VELERO_POD=$(oc get pods -n {{ cifmw_backup_restore_oadp_namespace }} -l deploy=velero --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+        oc exec -n {{ cifmw_backup_restore_oadp_namespace }} ${VELERO_POD} -- rm -f ${REMOTE_FILE} >&2 || true
+        oc exec -n {{ cifmw_backup_restore_oadp_namespace }} ${VELERO_POD} -- \
+          /velero backup download {{ _pvc_backup_name }} --insecure-skip-tls-verify -o ${REMOTE_FILE} >&2
+        oc exec -n {{ cifmw_backup_restore_oadp_namespace }} ${VELERO_POD} -- cat ${REMOTE_FILE} > ${WORKDIR}/backup.tar.gz
+        oc exec -n {{ cifmw_backup_restore_oadp_namespace }} ${VELERO_POD} -- rm -f ${REMOTE_FILE} >&2
+        mkdir -p ${WORKDIR}/backup
+        tar xzf ${WORKDIR}/backup.tar.gz -C ${WORKDIR}/backup
+      changed_when: false
 
-- name: Print PVC-to-node mapping
-  ansible.builtin.debug:
-    msg: "{{ _pvc_node_mapping.stdout_lines }}"
-  when: _pvc_node_mapping.stdout != ""
+    - name: Extract PVC-to-node mapping from PV nodeAffinity
+      ansible.builtin.shell: |
+        set -o pipefail
+        BACKUP_DIR="{{ _pvc_pin_workdir.path }}/backup"
+        PV_DIR="${BACKUP_DIR}/resources/persistentvolumes/cluster"
+        PVC_DIR="${BACKUP_DIR}/resources/persistentvolumeclaims/{{ cifmw_backup_restore_namespace }}"
+        if [ ! -d "${PV_DIR}" ]; then
+          echo "WARNING: No PV resources found in backup" >&2
+          exit 0
+        fi
+        for f in "${PV_DIR}"/*.json; do
+          # An empty directory would otherwise pass the literal glob to jq.
+          [ -f "$f" ] || continue
 
-- name: Create dummy Deployments to pin PVCs to nodes
-  ansible.builtin.shell: |
-    set -o pipefail
-    PVC_NAME="{{ item.split(':')[0] }}"
-    NODE_NAME="{{ item.split(':')[1] }}"
-    cat <<EOF | oc apply -f -
-    apiVersion: apps/v1
-    kind: Deployment
-    metadata:
-      name: pvc-pin-${PVC_NAME}
-      namespace: {{ cifmw_backup_restore_namespace }}
-      labels:
-        app: pvc-pin
-    spec:
-      replicas: 1
-      strategy:
-        type: Recreate
-      selector:
-        matchLabels:
-          app: pvc-pin
-          pvc: ${PVC_NAME}
-      template:
+          pvc=$(jq -r '.spec.claimRef.name // empty' "$f")
+          ns=$(jq -r '.spec.claimRef.namespace // empty' "$f")
+          [ "$ns" = "{{ cifmw_backup_restore_namespace }}" ] || continue
+          [ -n "$pvc" ] || continue
+
+          # Prefer the backed-up PVC's own StorageClass, falling back to the PV's.
+          sc=$(jq -r '.spec.storageClassName // empty' "${PVC_DIR}/${pvc}.json" 2>/dev/null || true)
+          [ -n "$sc" ] || sc=$(jq -r '.spec.storageClassName // empty' "$f")
+          [ -n "$sc" ] || { echo "ERROR: no StorageClass for ${ns}/${pvc}" >&2; exit 1; }
+
+          # Do not swallow lookup errors: a missing StorageClass or an API/RBAC
+          # failure must not silently skip pinning a WaitForFirstConsumer PVC.
+          binding_mode=$(oc get storageclass "$sc" -o jsonpath='{.volumeBindingMode}') \
+            || { echo "ERROR: failed to look up StorageClass '${sc}' for ${ns}/${pvc}" >&2; exit 1; }
+          [ "${binding_mode:-Immediate}" = "WaitForFirstConsumer" ] || continue
+
+          # Only node-level topology keys give a hostname. A single-valued
+          # zone/region expression would put a zone name into the nodeSelector
+          # and leave the placeholder and PVC Pending until the timeout.
+          node=$(jq -r '
+            [.spec.nodeAffinity.required.nodeSelectorTerms[]?.matchExpressions[]?
+             | select(.key == "kubernetes.io/hostname" or (.key | contains("topolvm")))
+             | .values[0] // empty]
+            | first // empty
+          ' "$f" 2>/dev/null || true)
+
+          # The node must exist in this cluster, otherwise the placeholder and
+          # its PVC stay Pending until the DataDownload times out.
+          if [ -z "$node" ] || ! oc get node "$node" >/dev/null 2>&1; then
+            echo "ERROR: ${ns}/${pvc} uses WaitForFirstConsumer storage but its node" >&2
+            echo "       cannot be resolved to a node in this cluster (got '${node}')" >&2
+            exit 1
+          fi
+
+          echo "${pvc}:${sc}:${node}"
+        done
+      register: _pvc_node_mapping
+      changed_when: false
+
+    - name: Print PVC-to-node mapping
+      ansible.builtin.debug:
+        msg: "{{ _pvc_node_mapping.stdout_lines }}"
+      when: _pvc_node_mapping.stdout != ""
+
+    - name: Create pause Deployments to pin PVCs to their original nodes
+      ansible.builtin.shell: |
+        set -o pipefail
+        PVC_NAME="{{ item.split(':')[0] }}"
+        NODE_NAME="{{ item.split(':')[2] }}"
+        # A PVC name can exceed the 63-character label-value limit, so use a
+        # short hash for the object name and the pvc-id label.
+        PVC_ID=$(printf '%s' "${PVC_NAME}" | sha256sum | cut -c1-16)
+        cat <<EOF | oc apply -f -
+        apiVersion: apps/v1
+        kind: Deployment
         metadata:
+          name: pvc-pin-${PVC_ID}
+          namespace: {{ cifmw_backup_restore_namespace }}
           labels:
             app: pvc-pin
-            pvc: ${PVC_NAME}
         spec:
-          nodeSelector:
-            kubernetes.io/hostname: ${NODE_NAME}
-          containers:
-          - name: pause
-            image: registry.k8s.io/pause:3.9
-            volumeMounts:
-            - name: data
-              mountPath: /data
-          volumes:
-          - name: data
-            persistentVolumeClaim:
-              claimName: ${PVC_NAME}
-    EOF
-  loop: "{{ _pvc_node_mapping.stdout_lines }}"
-  changed_when: true
-  when: _pvc_node_mapping.stdout != ""
-
-- name: Clean up downloaded backup metadata
-  ansible.builtin.file:
-    path: "{{ _backup_download.stdout }}"
-    state: absent
+          replicas: 1
+          strategy:
+            type: Recreate
+          selector:
+            matchLabels:
+              app: pvc-pin
+              pvc-id: ${PVC_ID}
+          template:
+            metadata:
+              labels:
+                app: pvc-pin
+                pvc-id: ${PVC_ID}
+            spec:
+              nodeSelector:
+                kubernetes.io/hostname: ${NODE_NAME}
+              securityContext:
+                runAsNonRoot: true
+                seccompProfile:
+                  type: RuntimeDefault
+              containers:
+              - name: pause
+                image: {{ cifmw_backup_restore_pin_pvcs_image }}
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop:
+                    - ALL
+                volumeMounts:
+                - name: data
+                  mountPath: /data
+              volumes:
+              - name: data
+                persistentVolumeClaim:
+                  claimName: ${PVC_NAME}
+        EOF
+      loop: "{{ _pvc_node_mapping.stdout_lines }}"
+      changed_when: true
+      when: _pvc_node_mapping.stdout != ""
+  always:
+    - name: Clean up downloaded backup metadata
+      ansible.builtin.file:
+        path: "{{ _pvc_pin_workdir.path }}"
+        state: absent
+      when: _pvc_pin_workdir.path is defined

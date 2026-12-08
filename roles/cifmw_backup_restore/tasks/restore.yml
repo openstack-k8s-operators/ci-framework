@@ -31,6 +31,10 @@
     _resources_backup_name: "openstack-backup-resources-{{ cifmw_backup_restore_backup_timestamp }}"
     _restore_suffix: "{{ lookup('pipe', 'date +%Y%m%d-%H%M%S') }}"
 
+- name: Derive PVC restore name
+  ansible.builtin.set_fact:
+    _pvc_restore_name: "openstack-restore-00-pvcs-{{ _restore_suffix }}"
+
 - name: Create temp directory for rendered templates
   ansible.builtin.tempfile:
     state: directory
@@ -150,61 +154,169 @@
     state: present
 
 # ========================================
-# Step 0.5: Pin PVCs to nodes (optional)
+# Step 0.5 + Step 1: Restore PVCs (Order 00)
 # ========================================
-- name: Pin PVCs to original nodes
-  ansible.builtin.include_tasks: restore_pin_pvcs.yml
-  when: cifmw_backup_restore_pin_pvcs | bool
+- name: Restore PVCs
+  block:
+    # The pinning Deployments only set selected-node; the Data Mover follows it
+    # only when restorePVC.ignoreDelayBinding is not enabled. A standalone
+    # restore against a cluster whose DPA still has it set would bind PVCs on
+    # arbitrary nodes or abort the DataDownload with "Target PVC has already
+    # been bound", so align the live DPA with the documented procedure first.
+    # Every read below is its own task so a failing `oc`/API call fails the run
+    # instead of being mistaken for an updated DaemonSet.
+    - name: Align restorePVC.ignoreDelayBinding on the live DPA
+      when: cifmw_backup_restore_pin_pvcs | bool
+      block:
+        - name: Get the DataProtectionApplication
+          kubernetes.core.k8s_info:
+            api_version: oadp.openshift.io/v1alpha1
+            kind: DataProtectionApplication
+            namespace: "{{ cifmw_backup_restore_oadp_namespace }}"
+          register: _dpa_info
 
-# ========================================
-# Step 1: Restore PVCs (Order 00)
-# ========================================
-- name: Render PVC restore
-  ansible.builtin.template:
-    src: 01-restore-order-00-pvcs.yaml.j2
-    dest: "{{ _cifmw_backup_restore_rendered_dir.path }}/01-restore-order-00-pvcs.yaml"
-    mode: "0644"
-  vars:
-    pvc_backup_name: "{{ _pvc_backup_name }}"
-    restore_suffix: "{{ _restore_suffix }}"
+        - name: Assert exactly one DataProtectionApplication exists
+          ansible.builtin.assert:
+            that:
+              - _dpa_info.resources | length == 1
+            fail_msg: >-
+              Expected exactly one DataProtectionApplication in
+              {{ cifmw_backup_restore_oadp_namespace }}, found
+              {{ _dpa_info.resources | length }}.
+            quiet: true
 
-- name: Pause before PVC restore
-  ansible.builtin.pause:
-    prompt: "Press Enter to restore PVCs, or Ctrl+C then 'A' to abort"
-  when: not (cifmw_backup_restore_auto_ack | bool)
+        - name: Disable restorePVC.ignoreDelayBinding on the live DPA
+          when: >-
+            _dpa_info.resources[0].spec.configuration.nodeAgent.restorePVC.ignoreDelayBinding
+            | default(false) | bool
+          block:
+            - name: Read the current node-agent DaemonSet
+              kubernetes.core.k8s_info:
+                api_version: apps/v1
+                kind: DaemonSet
+                namespace: "{{ cifmw_backup_restore_oadp_namespace }}"
+                name: node-agent
+              register: _node_agent_ds
+              until: _node_agent_ds.resources | length == 1
+              retries: 3
+              delay: 5
 
-- name: Create PVC restore
-  kubernetes.core.k8s:
-    src: "{{ _cifmw_backup_restore_rendered_dir.path }}/01-restore-order-00-pvcs.yaml"
-    state: present
+            - name: Patch the DPA to disable restorePVC.ignoreDelayBinding
+              kubernetes.core.k8s:
+                api_version: oadp.openshift.io/v1alpha1
+                kind: DataProtectionApplication
+                namespace: "{{ cifmw_backup_restore_oadp_namespace }}"
+                name: "{{ _dpa_info.resources[0].metadata.name }}"
+                state: patched
+                definition:
+                  spec:
+                    configuration:
+                      nodeAgent:
+                        restorePVC:
+                          ignoreDelayBinding: false
+              register: _dpa_patch
 
-- name: Wait for PVC restore
-  ansible.builtin.include_tasks: wait_for_restore.yml
-  vars:
-    _restore_name: "openstack-restore-00-pvcs-{{ _restore_suffix }}"
-    _step_name: "Step 1 (PVC restore)"
+            - name: Wait for node-agent to run the patched configuration
+              kubernetes.core.k8s_info:
+                api_version: apps/v1
+                kind: DaemonSet
+                namespace: "{{ cifmw_backup_restore_oadp_namespace }}"
+                name: node-agent
+              register: _node_agent_ds_ready
+              # The generation must move past the one read before the patch,
+              # otherwise a still-complete pre-patch rollout would look ready.
+              until: >-
+                ((_node_agent_ds_ready.resources | first | default({'status': {}})).status
+                  | default({})).get('observedGeneration', 0) | int
+                  > (_node_agent_ds.resources[0].metadata.generation | int)
+                and ((_node_agent_ds_ready.resources | first | default({'status': {}})).status
+                  | default({})).get('updatedNumberScheduled', 0) | int
+                  == ((_node_agent_ds_ready.resources | first | default({'status': {}})).status
+                  | default({})).get('desiredNumberScheduled', 0) | int
+                and ((_node_agent_ds_ready.resources | first | default({'status': {}})).status
+                  | default({})).get('numberReady', 0) | int
+                  == ((_node_agent_ds_ready.resources | first | default({'status': {}})).status
+                  | default({})).get('desiredNumberScheduled', 0) | int
+              retries: 30
+              delay: 10
 
-- name: Get PVC-pin dummy Deployments
-  kubernetes.core.k8s_info:
-    api_version: apps/v1
-    kind: Deployment
-    namespace: "{{ cifmw_backup_restore_namespace }}"
-    label_selectors:
-      - app=pvc-pin
-  register: _pvc_pin_deployments
-  when: cifmw_backup_restore_pin_pvcs | bool
+            - name: Assert restorePVC.ignoreDelayBinding is disabled
+              ansible.builtin.assert:
+                that:
+                  - >-
+                    not (_dpa_patch.result.spec.configuration.nodeAgent.restorePVC.ignoreDelayBinding
+                    | default(false) | bool)
+                fail_msg: "restorePVC.ignoreDelayBinding is still enabled on the DPA."
+                quiet: true
 
-- name: Delete dummy Deployments after PVC restore
-  kubernetes.core.k8s:
-    api_version: apps/v1
-    kind: Deployment
-    namespace: "{{ cifmw_backup_restore_namespace }}"
-    name: "{{ item.metadata.name }}"
-    state: absent
-  loop: "{{ _pvc_pin_deployments.resources | default([]) }}"
-  loop_control:
-    label: "{{ item.metadata.name }}"
-  when: cifmw_backup_restore_pin_pvcs | bool
+    - name: Pin PVCs to original nodes
+      ansible.builtin.include_tasks: restore_pin_pvcs.yml
+      when: cifmw_backup_restore_pin_pvcs | bool
+
+    - name: Render PVC restore
+      ansible.builtin.template:
+        src: 01-restore-order-00-pvcs.yaml.j2
+        dest: "{{ _cifmw_backup_restore_rendered_dir.path }}/01-restore-order-00-pvcs.yaml"
+        mode: "0644"
+      vars:
+        pvc_backup_name: "{{ _pvc_backup_name }}"
+        restore_suffix: "{{ _restore_suffix }}"
+
+    - name: Pause before PVC restore
+      ansible.builtin.pause:
+        prompt: "Press Enter to restore PVCs, or Ctrl+C then 'A' to abort"
+      when: not (cifmw_backup_restore_auto_ack | bool)
+
+    - name: Create PVC restore
+      kubernetes.core.k8s:
+        src: "{{ _cifmw_backup_restore_rendered_dir.path }}/01-restore-order-00-pvcs.yaml"
+        state: present
+
+    - name: Wait for PVC restore
+      ansible.builtin.include_tasks: wait_for_restore.yml
+      vars:
+        _restore_name: "{{ _pvc_restore_name }}"
+        _step_name: "Step 1 (PVC restore)"
+
+    # The pinning pods must outlive the DataDownloads: deleting them while a
+    # download is still running can unpin the PVC and strand the restore.
+    - name: Wait for DataDownloads to reach a terminal phase
+      ansible.builtin.command:
+        cmd: >-
+          oc get datadownload -n {{ cifmw_backup_restore_oadp_namespace }}
+          -l velero.io/restore-name={{ _pvc_restore_name }}
+          -o jsonpath='{range .items[*]}{.metadata.name}={.status.phase}{"\n"}{end}'
+      register: _datadownload_phases
+      changed_when: false
+      until: >-
+        (_datadownload_phases.stdout_lines | default([]))
+        | reject('search', '=(Completed|Failed|Canceled)$')
+        | list | length == 0
+      retries: "{{ (cifmw_backup_restore_restore_timeout | int / 10) | int }}"
+      delay: 10
+      when: cifmw_backup_restore_pin_pvcs | bool
+  always:
+    - name: Get PVC-pin dummy Deployments
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        namespace: "{{ cifmw_backup_restore_namespace }}"
+        label_selectors:
+          - app=pvc-pin
+      register: _pvc_pin_deployments
+      when: cifmw_backup_restore_pin_pvcs | bool
+
+    - name: Delete dummy Deployments after PVC restore
+      kubernetes.core.k8s:
+        api_version: apps/v1
+        kind: Deployment
+        namespace: "{{ cifmw_backup_restore_namespace }}"
+        name: "{{ item.metadata.name }}"
+        state: absent
+      loop: "{{ _pvc_pin_deployments.resources | default([]) }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      when: cifmw_backup_restore_pin_pvcs | bool
 
 # ========================================
 # Step 2: Restore Foundation (Order 10)
