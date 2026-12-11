@@ -15,6 +15,7 @@ Optional service journal collection uses Ansible privilege escalation on selecte
 * `cifmw_artifacts_gather_edpm_logs`: (Boolean) Enables edpm logs fetching. Defaults to `true`
 * `cifmw_artifacts_service_logs`: (List) Systemd unit names whose journals to collect during CI log collection. Defaults to `[]`. Writes `~/zuul-output/logs/<unit>.log`, published as `<node>/<unit>.log` in Zuul. Set in Zuul job variables for all nodes. Collects journals only, not service log files.
 * `cifmw_artifacts_mask_logs`: (Boolean) Enables artifacts and logs masking. Defaults to `true`
+* `cifmw_artifacts_mask_secret_vars`: (List) Names of Ansible variables holding known secret values (e.g. `llm_credentials.api_key`, dotted paths supported) to redact from the collected logs, even when split across multiple lines. Every line holding a fragment of one of these secrets is replaced with a redaction marker. Only variable *names* belong here — never literal secret values. The role fails if any listed variable cannot be resolved to a non-empty string. Defaults to `[]`.
 
 ## Examples
 Set the list in a Zuul job's `vars` to collect journals on all nodes:
