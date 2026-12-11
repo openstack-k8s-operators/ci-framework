@@ -1,0 +1,30 @@
+---
+- name: Check for existing deployment image parameters
+  ansible.builtin.stat:
+    path: "{{ cifmw_edpm_build_images_basedir }}/artifacts/parameters/zuul-params.yml"
+  register: _cifmw_edpm_build_images_parameters_file
+
+- name: Read existing deployment image parameters without modifying them
+  when: _cifmw_edpm_build_images_parameters_file.stat.exists
+  ansible.builtin.slurp:
+    src: "{{ cifmw_edpm_build_images_basedir }}/artifacts/parameters/zuul-params.yml"
+  register: _cifmw_edpm_build_images_parameters
+
+- name: Write disk references and registry configuration for deployment
+  vars:
+    _cifmw_edpm_build_images_existing_parameters: >-
+      {{ (_cifmw_edpm_build_images_parameters.content | b64decode | from_yaml)
+         if _cifmw_edpm_build_images_parameters_file.stat.exists else {} }}
+  ansible.builtin.copy:
+    dest: "{{ cifmw_edpm_build_images_basedir }}/artifacts/bootc-images.yml"
+    mode: "0644"
+    content: >-
+      {{ {
+           'cifmw_build_images_output':
+             (_cifmw_edpm_build_images_existing_parameters.cifmw_build_images_output | default({})) |
+             combine(cifmw_build_images_output | default({}), recursive=true) |
+             combine(cifmw_edpm_build_images_bootc_output, recursive=true),
+           'content_provider_registry_ip': cifmw_rp_registry_ip,
+           'content_provider_registry_ip_port': cifmw_rp_registry_ip ~ ':5001',
+           'content_provider_registry_available': true
+         } | to_nice_yaml }}
