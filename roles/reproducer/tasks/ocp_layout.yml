@@ -222,8 +222,11 @@
     _domain: "{{ cifmw_devscripts_config.base_domain}}"
     _pxe_host: "pxe.{{ _cluster }}.{{ _domain }}"
   block:
-    ## Use a dedicated port, this instance will be removed
-    # once OCP cluster is deployed.
+    ## Use a dedicated port. Required for the whole cluster lifetime:
+    ## the in-cluster metal3 baremetal-operator keeps reconciling the
+    ## BareMetalHosts (power state, registration) long after the
+    ## devscripts install phase completes. The instance and its
+    ## firewall port are removed by libvirt_manager clean_layout.
     - name: Ensure VBMC is present
       vars:
         cifmw_virtualbmc_daemon_port: 51881
@@ -384,10 +387,13 @@
     - name: Ensure dnsmasq is reloaded
       ansible.builtin.meta: flush_handlers
 
-    # We set that temporary rule as "permanent" in order to ensure it
-    # persists even if the firewalld service is reloaded during some
-    # devscripts step (upgrade, for instance).
-    - name: Allow libvirt zone on the temporary VBMC port
+    # Set the rule as "permanent" so it survives firewalld reloads
+    # (e.g. during devscripts steps such as upgrades) and stays open
+    # for the whole cluster lifetime - the in-cluster metal3
+    # baremetal-operator reaches the VBMC endpoints (power state,
+    # registration) continuously. It is closed together with the VBMC
+    # instance by libvirt_manager clean_layout.
+    - name: Allow libvirt zone on the VBMC port
       become: true
       ansible.posix.firewalld:
         port: "51881-51899/udp"
@@ -411,18 +417,16 @@
         immediate: true
         permanent: true
 
+    # Do NOT remove the virtualbmc instance here: the OCP cluster's
+    # metal3/baremetal-operator reconciles the BareMetalHosts for the
+    # whole cluster lifetime and needs the IPMI endpoints
+    # (ipmi://ipmi.utility:5188x) to stay reachable. Removing it right
+    # after the devscripts role returns races metal3 provisioning of
+    # the last worker(s) and permanently wedges their BareMetalHost in
+    # "provisioning"/"registration error", leaving the cluster one node
+    # short (NNCP NoMatchingNode / oc wait timeouts, OSPCIX-1599).
+    # The instance is cleaned up with the rest of the layout by
+    # libvirt_manager/tasks/clean_layout.yml.
     - name: Run devscripts role
       ansible.builtin.include_role:
         name: devscripts
-
-    - name: Remove temporary virtualbmc instance
-      ansible.builtin.include_role:
-        name: "virtualbmc"
-        tasks_from: "cleanup.yml"
-
-    - name: Remove temporary VBMC port from libvirt zone
-      become: true
-      ansible.posix.firewalld:
-        port: "51881-51899/udp"
-        zone: libvirt
-        state: disabled
