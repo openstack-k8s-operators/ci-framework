@@ -363,18 +363,23 @@
               --to-source {{ router_loopback_ip }}
           changed_when: true
 
-        # neutron-tempest-plugin runs its EVPN connectivity checks on the
-        # VTEP, inside the VNI's VRF: SSH and TCP checks go through
-        # "socat ... so-bindtodevice=evpnvrf-<vni>", because "ip vrf exec"
-        # needs root and fails under SELinux enforcing (and when the tempest
-        # host is the VTEP the checks use in-process bound sockets instead,
-        # so socat is not needed there).
-        - name: Install socat for the EVPN tempest connectivity checks
+        # The EVPN tempest tests run on the VTEP, inside the VNI's VRF:
+        # - neutron-tempest-plugin connectivity checks: SSH and TCP checks go
+        #   through "socat ... so-bindtodevice=evpnvrf-<vni>", because
+        #   "ip vrf exec" needs root and fails under SELinux enforcing.
+        # - whitebox-neutron-tempest-plugin QoS tests: the DSCP test captures
+        #   the tenant traffic on vxlan-<vni> with tcpdump, and the bandwidth
+        #   limit tests run the iperf3 client through a socat relay. Without
+        #   tcpdump and iperf3, those tests skip.
+        - name: Install the tools for the EVPN tempest tests
           when:
             - router_evpn_vtep | default(false)
           become: true
           ansible.builtin.package:
-            name: socat
+            name:
+              - socat
+              - tcpdump
+              - iperf3
             state: present
 
     - name: Add route to RH intranet from router via HV when IPv6
