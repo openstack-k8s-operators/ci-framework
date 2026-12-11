@@ -124,6 +124,7 @@ PROTECT_KEYS = [
     "_pwd",
     "_PWD",
     "_secret_content",
+    "_timing_data_token",
     "abotrabbitmq",
     "accessSecret",
     "adcCredentialSecret",
@@ -140,6 +141,7 @@ PROTECT_KEYS = [
     "authCertSecret",
     "Authkey",
     "authkey",
+    "authEncryptionKey",
     "aws_secret_access_key",
     "BARBICAN_SIMPLE_CRYPTO_ENCRYPTION_KEY",
     "BarbicanDatabasePassword",
@@ -161,6 +163,7 @@ PROTECT_KEYS = [
     "cifmw_openshift_login_password",
     "cifmw_openshift_login_token",
     "cifmw_openshift_password",
+    "cifmw_openshift_token",
     "CinderDatabasePassword",
     "CinderPassword",
     "client_secret",
@@ -168,6 +171,9 @@ PROTECT_KEYS = [
     "clientsecret",
     "ClientKey",
     "cloud_admin_user_password",
+    "CloudKittyPassword",
+    "CredentialKeys0",
+    "CredentialKeys1",
     "database_connection",
     "databasePassword",
     "DatabasePassword",
@@ -194,6 +200,7 @@ PROTECT_KEYS = [
     "HeatDatabasePassword",
     "HeatPassword",
     "heartbeat_key",
+    "htpasswd",
     "http_basic_password",
     "idp_password",
     "idp_test_user_password",
@@ -205,10 +212,13 @@ PROTECT_KEYS = [
     "image_ssh_password",
     "infoblox_password",
     "ipmi_password",
+    "IRONIC_HTPASSWD",
+    "IRONIC_RPC_HTPASSWD",
     "IronicDatabasePassword",
     "IronicInspectorDatabasePassword",
     "IronicInspectorPassword",
     "IronicPassword",
+    "kek",
     "key-password",
     "key-store-password",
     "key_password",
@@ -287,24 +297,52 @@ PROTECT_KEYS = [
     "secret_key",
     "server-ca-passphrase",
     "ServicePassword",
+    "simplecryptokek",
     "slave_connection",
     "SPRING_DATASOURCE_PASSWORD",
     "sql_connection",
     "ssh-privatekey",
     "sshkey",
     "stack_domain_admin_password",
+    "stackDomainAdminPassword",
     "staticPasswords",
+    "SwiftPassword",
+    "tls.key",
+    "WatcherPassword",
     "X-Auth-Token",
 ]
+# YAML block scalar indicators: the secret, if any, is on the following lines.
+YAML_BLOCK_INDICATORS = frozenset(["|", "|-", "|+", ">", ">-", ">+"])
+# CLI tools whose credential flags are masked
+CLI_TOOLS = ["oc", "kubectl", "podman", "docker", "skopeo", "buildah", "helm"]
 # Masking string
 MASK_STR = "**********"
 
 # regex of excluded file extensions
 excluded_file_ext_regex = r"(^.*(%s).*)" % "|".join(EXCLUDED_FILE_EXT)
 
-QUICK_KEYWORDS = frozenset([key.lower() for key in PROTECT_KEYS])
+# Keywords for the quick pre-check. A key that contains another key
+# ("adminpassword" contains "password") cannot change the result of a
+# substring check, so it is left out to keep the check fast.
+_LOWER_KEYS = {key.lower() for key in PROTECT_KEYS}
+QUICK_KEYWORDS = frozenset(
+    key for key in _LOWER_KEYS if not any(o != key and o in key for o in _LOWER_KEYS)
+)
 
 TOKEN_PREFIXES = frozenset(["sk-proj", "sk-admin", "sk-svcacct"])
+
+_PROTECT_KEYS_RE = "|".join(re.escape(key) for key in PROTECT_KEYS)
+_PRIVATE_KEY_LABEL_RE = r"(?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"
+# A whole CLI argument: 'single quoted', "double quoted" (with \\ escapes),
+# bare, or an unterminated quote running to the end of the line.
+_CLI_VALUE_RE = r"(?:'([^']*)'|\"((?:[^\"\\]|\\.)*)\"|([^\s'\"\\]+)|(['\"]\S.*$))"
+# A value that already looks masked: all mask characters, 'ab**********yz' or
+# 'sha256~**********'.
+_MASKED_SHAPE_RE = re.compile(
+    r"\*{6,}|(?:sha256~|.{0,2})" + re.escape(MASK_STR) + r".{0,2}"
+)
+# Templated ({{ var }}) or environment variable ($VAR, ${VAR}, $(cmd)) values.
+_TEMPLATED_RE = re.compile(r"\{\{|\$[A-Za-z_{(]")
 
 # Pre-compiled regex patterns for log file masking.
 LOG_PATTERNS = {
@@ -312,16 +350,14 @@ LOG_PATTERNS = {
     # Groups: (1=prefix, 2=", 3=key, 4=", 5=space-before, 6=sep, 7=space-after, 8=", 9=value, 10=")
     "python_dict_quoted": re.compile(
         r"((?:\s|\\n)*)(['\"])("
-        + "|".join(PROTECT_KEYS)
+        + _PROTECT_KEYS_RE
         + r")(['\"])(\s*)([:=])(\s*)(['\"])([^'\"]+)(['\"])",
         re.IGNORECASE,
     ),
     # Matches: 'password': 123456789 OR \n'password': 123456789
     # Groups: (1=prefix, 2=", 3=key, 4=", 5=space-before, 6=sep, 7=space-after, 8=value)
     "python_dict_numeric": re.compile(
-        r"((?:\s|\\n)*)(['\"])("
-        + "|".join(PROTECT_KEYS)
-        + r")(['\"])(\s*)(:)(\s*)(\d{6,})",
+        r"((?:\s|\\n)*)(['\"])(" + _PROTECT_KEYS_RE + r")(['\"])(\s*)(:)(\s*)(\d{6,})",
         re.IGNORECASE,
     ),
     # Matches: password: value OR netapp_password=secret OR \npassword: value
@@ -329,17 +365,49 @@ LOG_PATTERNS = {
     # 6=open-quote(optional), 7=value, 8=close-quote(optional))
     "plain_key_value": re.compile(
         r"((?:\s|\\n)*)\b("
-        + "|".join(PROTECT_KEYS)
+        + _PROTECT_KEYS_RE
         + r')\b(\s*)([:=])(\s*)(["\']?)([^\s\\"\']+)(["\']?)',
         re.IGNORECASE,
     ),
     # Matches: SHA256 tokens (OpenShift style)
     "sha256_token": re.compile(r"sha256~[A-Za-z0-9_-]+"),
     # Matches: Bearer <token>
-    "bearer": re.compile(r"Bearer\s+[a-zA-Z0-9_-]{20,}", re.IGNORECASE),
-    # Matches: ://user:pass@host
-    "connection_string": re.compile(
-        r"://([a-zA-Z0-9_-]+):([a-zA-Z0-9_@!#$%^&*]+)@([a-zA-Z0-9.-]+)"
+    "bearer": re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.IGNORECASE),
+    # Matches: ://userinfo@ where userinfo is user:pass, :pass or a lone token.
+    # The authority ends at the first / ? # or whitespace, so the host, path,
+    # query and fragment are kept. Group 1 is the userinfo.
+    "connection_string": re.compile(r"://([^/?#\s]+)@"),
+    # Matches: JSON Web Tokens (header.payload.signature)
+    "jwt": re.compile(
+        r"eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{10,}"
+    ),
+    # Matches: a whole private key on one line, e.g. in JSON with \\n escapes
+    # Groups: (1=BEGIN marker, 2=key data and escaped newlines, 3=END marker)
+    "private_key_inline": re.compile(
+        r"(-----BEGIN "
+        + _PRIVATE_KEY_LABEL_RE
+        + r")(.+?)(-----END "
+        + _PRIVATE_KEY_LABEL_RE
+        + r")"
+    ),
+    "private_key_begin": re.compile(r"-----BEGIN " + _PRIVATE_KEY_LABEL_RE),
+    "private_key_end": re.compile(r"-----END " + _PRIVATE_KEY_LABEL_RE),
+    # Matches: a line of a multi-line private key body, keeping indentation and quotes
+    # Groups: (1=indentation and open-quote, 2=key data, 3=close-quote and line ending)
+    "private_key_body": re.compile(r"^(\s*['\"]?)([A-Za-z0-9+/=]+)(['\"]?,?\s*)$"),
+    # Matches: PEM headers and blank lines that can appear inside a private key block
+    "private_key_header": re.compile(r"^\s*(?:(?:Proc-Type|DEK-Info|Comment):.*)?$"),
+    "cli_tool": re.compile(r"\b(?:%s)\b" % "|".join(CLI_TOOLS)),
+    # Matches: --password X OR --token=X OR --creds user:X OR --src-creds=user:X
+    # Groups: (1=flag and separator, 2=single-quoted, 3=double-quoted, 4=bare,
+    # 5=unterminated quote to the end of the line)
+    "cli_secret_flag": re.compile(
+        r"((?<!\S)--(?:password|token|(?:src-|dest-)?creds)(?:=|\s+))" + _CLI_VALUE_RE
+    ),
+    # Matches: login ... -p X (-p is only a password for login subcommands)
+    # Groups: (1=everything up to the value, 2-5=value as above)
+    "cli_login_password": re.compile(
+        r"(\blogin\b.*?(?<!\S)-p(?:=|\s+))" + _CLI_VALUE_RE
     ),
     "openai_secret": re.compile(r"sk\-svcacct\S+|sk\-proj\S+|sk\-admin\S+"),
 }
@@ -379,35 +447,61 @@ def crawl(module, path) -> bool:
     return any(results)
 
 
+def _is_templated(value):
+    return _TEMPLATED_RE.match(value) is not None
+
+
 def _get_masked_string(value):
     # Not process empty strings
     if len(value.strip("'\"")) == 0:
+        return value
+    # A YAML block indicator (the value is on the next lines) or a template
+    if value in YAML_BLOCK_INDICATORS or _is_templated(value):
+        return value
+    # Already masked: a value that only partly contains MASK_STR still has
+    # something left to mask
+    if _MASKED_SHAPE_RE.fullmatch(value):
+        return value
+    # A private key already masked in place, keeping its BEGIN and END markers
+    if "-----BEGIN " in value and MASK_STR in value:
         return value
     if len(value) <= 4:
         return value[:2] + MASK_STR
     return value[:2] + MASK_STR + value[-2:]
 
 
-def mask_log_line(line: str) -> str:
+def _mask_cli_flags(line):
     """
-    Masks several secrets occurrence in a single line.
-    Works good with big file with long lines and sparse secrets.
-
-    Returns masked line with secrets replaced by MASK_STR
+    Masks credentials passed as command line flags to CLI_TOOLS, e.g.
+    oc login -p X, podman login --password=X, skopeo copy --creds user:X.
+    The whole argument is replaced, including everything inside its quotes.
+    Templated ({{ var }}) and environment variable ($VAR) values are kept.
     """
 
-    line_lower = line.lower()
-    has_keyword = any(kw in line_lower for kw in QUICK_KEYWORDS)
-    has_prefix = any(prefix in line_lower for prefix in TOKEN_PREFIXES)
-
-    if has_prefix:
-        # OpenAI secret tokens: sk-proj-XXX..., sk-svcacct-XXX..., sk-admin-XXX...
-        # sk-proj-12345678-ABCDEFGH: **********
-        line = LOG_PATTERNS["openai_secret"].sub(MASK_STR, line)
-
-    if not has_keyword:
+    if not LOG_PATTERNS["cli_tool"].search(line):
         return line
 
+    def mask_value(m):
+        prefix = m.group(1)
+        if m.group(5) is not None:
+            return f"{prefix}{m.group(5)[0]}{MASK_STR}"
+        quote, value = next(
+            (q, v) for q, v in zip(("'", '"', ""), m.group(2, 3, 4)) if v is not None
+        )
+        if not value or _is_templated(value):
+            return m.group(0)
+        return f"{prefix}{quote}{MASK_STR}{quote}"
+
+    line = LOG_PATTERNS["cli_secret_flag"].sub(mask_value, line)
+    if "login" in line:
+        line = LOG_PATTERNS["cli_login_password"].sub(mask_value, line)
+    return line
+
+
+def _mask_protected_keys(line):
+    """
+    Masks values of the keys listed in PROTECT_KEYS.
+    """
     # Pattern 1: 'password': 'value'
     # Groups: (1=prefix, 2=", 3=key, 4=", 5=space-before, 6=sep, 7=space-after, 8=", 9=value, 10=")
     line = LOG_PATTERNS["python_dict_quoted"].sub(
@@ -429,18 +523,78 @@ def mask_log_line(line: str) -> str:
         lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}{m.group(5)}{m.group(6)}{_get_masked_string(m.group(7))}{m.group(8)}",
         line,
     )
-    # SHA256 tokens
+
+    return line
+
+
+def _mask_url_credentials(m):
+    userinfo = m.group(1)
+    password = userinfo.partition(":")[2] if ":" in userinfo else userinfo
+    if _is_templated(password):
+        return m.group(0)
+    if ":" in userinfo:
+        return f"://{MASK_STR}:{MASK_STR}@"
+    return f"://{MASK_STR}@"
+
+
+def _mask_inline_private_key(m):
+    """
+    Masks a private key written on one line, keeping the BEGIN and END
+    markers and the (escaped) newlines around the key data so that JSON
+    and YAML strings stay valid.
+    """
+    body = m.group(2)
+    lead = re.match(r"(?:\\+n|\s)*", body).group(0)
+    trail = re.search(r"(?:\\+n|\s)*$", body).group(0)
+    if len(lead) >= len(body):
+        return m.group(0)
+    return f"{m.group(1)}{lead}{MASK_STR}{trail}{m.group(3)}"
+
+
+def _sub(pattern, repl):
+    return lambda line: pattern.sub(repl, line)
+
+
+# Masking steps, run in order. Each is (needles, function): the function only
+# runs when the line contains a needle, which is much cheaper than running every
+# regex on every line. A needle must be text the step requires, so skipping a
+# line never changes the result.
+RULES = (
+    # OpenAI secret tokens: sk-proj-XXX..., sk-svcacct-XXX..., sk-admin-XXX...
+    # sk-proj-12345678-ABCDEFGH -> **********
+    (tuple(TOKEN_PREFIXES), _sub(LOG_PATTERNS["openai_secret"], MASK_STR)),
+    # JWT: eyJhbGci...eyJzdWIi...signature -> ey**********re
+    (("eyj",), _sub(LOG_PATTERNS["jwt"], lambda m: _get_masked_string(m.group(0)))),
     # sha256~abc123... -> sha256~**********
-    line = LOG_PATTERNS["sha256_token"].sub(f"sha256~{MASK_STR}", line)
-
-    # Bearer tokens
+    (("sha256~",), _sub(LOG_PATTERNS["sha256_token"], f"sha256~{MASK_STR}")),
     # Bearer abc123... -> Bearer **********
-    line = LOG_PATTERNS["bearer"].sub(f"Bearer {MASK_STR}", line)
+    (("bearer",), _sub(LOG_PATTERNS["bearer"], f"Bearer {MASK_STR}")),
+    # mysql://user:pas123@localhost:3306/db -> mysql://**********:**********@localhost:3306/db
+    (("://",), _sub(LOG_PATTERNS["connection_string"], _mask_url_credentials)),
+    # "key": "-----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----"
+    (
+        ("private key",),
+        _sub(LOG_PATTERNS["private_key_inline"], _mask_inline_private_key),
+    ),
+    # oc login -p X, podman login --password=X, skopeo --creds u:X
+    (("--", " -"), _mask_cli_flags),
+    # password: X, 'token': 'X', ...
+    (tuple(QUICK_KEYWORDS), _mask_protected_keys),
+)
 
-    # Connection_string tokens
-    # mysql://user:pas123@localhost:3306/db -> mysql://*****:*******@:3306/db"
-    line = LOG_PATTERNS["connection_string"].sub(f"://{MASK_STR}:{MASK_STR}@", line)
 
+def mask_log_line(line: str) -> str:
+    """
+    Masks several secrets occurrence in a single line.
+    Works good with big file with long lines and sparse secrets.
+
+    Returns masked line with secrets replaced by MASK_STR
+    """
+
+    line_lower = line.lower()
+    for needles, mask in RULES:
+        if any(n in line_lower for n in needles):
+            line = mask(line)
     return line
 
 
@@ -458,8 +612,27 @@ def mask_log_file_lines(infile, outfile, changed) -> bool:
     """
     Mask log file lines with skip logic.
 
+    Lines between a private key BEGIN marker and its END marker are masked,
+    keeping the markers. If a line in that range does not look like key data,
+    the block is treated as truncated and normal processing resumes.
     """
+    in_private_key = False
     for line in infile:
+        if in_private_key:
+            if LOG_PATTERNS["private_key_end"].search(line):
+                in_private_key = False
+                outfile.write(line)
+                continue
+            body = LOG_PATTERNS["private_key_body"].match(line)
+            if body:
+                changed = True
+                outfile.write(f"{body.group(1)}{MASK_STR}{body.group(3)}")
+                continue
+            if LOG_PATTERNS["private_key_header"].match(line):
+                outfile.write(line)
+                continue
+            in_private_key = False
+
         # Skip Ansible task headers
         if should_skip_ansible_line(line):
             outfile.write(line)
@@ -469,6 +642,12 @@ def mask_log_file_lines(infile, outfile, changed) -> bool:
         if masked_line != line:
             changed = True
         outfile.write(masked_line)
+
+        if "PRIVATE KEY" in line:
+            in_private_key = bool(
+                LOG_PATTERNS["private_key_begin"].search(line)
+                and not LOG_PATTERNS["private_key_end"].search(line)
+            )
 
     return changed
 
