@@ -8,7 +8,6 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 DOCUMENTATION = r"""
-  ---
   module: ci_nmstate_apply_state
   short_description: Apply a given nmstate state to the target host.
   description:
