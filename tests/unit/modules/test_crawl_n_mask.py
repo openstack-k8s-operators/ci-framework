@@ -34,6 +34,8 @@ class TestCrawlNMask:
                     "path": test_dir,
                     "strict_patterns": [],
                     "strict_masking": False,
+                    "exclude_dirs": list(cnm.EXCLUDED_DIRS),
+                    "exclude_files_re": list(cnm.EXCLUDED_FILE_EXT),
                 },
             )
             assert result["changed"]
@@ -66,9 +68,65 @@ class TestCrawlNMask:
                     "path": test_dir,
                     "strict_patterns": [],
                     "strict_masking": False,
+                    "exclude_dirs": list(cnm.EXCLUDED_DIRS),
+                    "exclude_files_re": list(cnm.EXCLUDED_FILE_EXT),
                 },
             )
             assert not result["changed"]
+
+    def _crawl_files(self, walk, **params):
+        # Runs a crawl over the given mocked os.walk and returns the
+        # file arguments passed to mask_file.
+        crawl_params = {
+            "path": "/test",
+            "strict_patterns": [],
+            "strict_masking": False,
+            "exclude_dirs": [],
+            "exclude_files_re": list(cnm.EXCLUDED_FILE_EXT),
+        }
+        crawl_params.update(params)
+        with patch("os.walk") as mock_walk, patch(
+            "plugins.modules.crawl_n_mask.Pool"
+        ) as mock_pool:
+            mock_walk.return_value = walk
+            mock_pool_instance = MagicMock()
+            mock_pool.return_value.__enter__.return_value = mock_pool_instance
+            mock_pool_instance.starmap.return_value = []
+            cnm.crawl(MagicMock(), crawl_params)
+            return mock_pool_instance.starmap.call_args[0][1]
+
+    def test_crawl_respects_exclude_dirs(self):
+        # Files under excluded directories are not passed to mask_file
+        processed = self._crawl_files(
+            [("/test", [], ["keep.yaml"]), ("/test/venv", [], ["skip.yaml"])],
+            exclude_dirs=["venv"],
+        )
+        assert processed == [
+            [
+                {
+                    "path": "/test/keep.yaml",
+                    "strict_patterns": [],
+                    "strict_masking": False,
+                }
+            ]
+        ]
+
+    def test_crawl_respects_exclude_files_re(self):
+        # Files matching the exclude_files_re regex are not passed to
+        # mask_file
+        processed = self._crawl_files(
+            [("/test", [], ["keep.yaml", "skip.log"])],
+            exclude_files_re=["log"],
+        )
+        assert processed == [
+            [
+                {
+                    "path": "/test/keep.yaml",
+                    "strict_patterns": [],
+                    "strict_masking": False,
+                }
+            ]
+        ]
 
     def test_get_masked_string_scenario_1(self):
         example_value = "test1234"

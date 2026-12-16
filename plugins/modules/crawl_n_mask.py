@@ -67,6 +67,36 @@ options:
             - sha256_token
         type: list
         elements: str
+    exclude_dirs:
+        description:
+            - Directory names excluded from the masking crawl.
+            - Any parent directory (except the root) with a matching
+              name is skipped together with its content.
+        required: false
+        default:
+            - openstack-k8s-operators-openstack-must-gather
+            - tmp
+            - venv
+            - .git
+            - .github
+        type: list
+        elements: str
+    exclude_files_re:
+        description:
+            - Regular expressions for file names excluded from masking.
+        required: false
+        default:
+            - .py
+            - .html
+            - .DS_Store
+            - .tar.*
+            - .rpm
+            - .zip
+            - .j2
+            - .subunit
+            - .tmp
+        type: list
+        elements: str
 
 author:
     - Amartya Sinha (@amartyasinha)
@@ -88,6 +118,14 @@ EXAMPLES = r"""
 - name: Fail the job when secrets were detected
   ansible.builtin.fail:
     when: crawl_n_mask_result.strict_pattern_detected
+
+- name: Mask secrets, skipping the venv and .git directories
+  cifmw.general.crawl_n_mask:
+    path: /home/zuul/logs
+    isdir: True
+    exclude_dirs:
+      - venv
+      - .git
 
 - name: Mask my_secrets.yaml
   cifmw.general.crawl_n_mask:
@@ -350,8 +388,9 @@ PROTECT_KEYS = [
 # Masking string
 MASK_STR = "**********"
 
-# regex of excluded file extensions
-excluded_file_ext_regex = r"(^.*(%s).*)" % "|".join(EXCLUDED_FILE_EXT)
+def _excluded_file_ext_regex(exclude_files_re):
+    # regex of excluded file extensions
+    return r"(^.*(%s).*)" % "|".join(exclude_files_re)
 
 QUICK_KEYWORDS = frozenset([key.lower() for key in PROTECT_KEYS])
 
@@ -416,13 +455,14 @@ def crawl(module, params: dict) -> Result:
     """
     mask_file_args = []
     base_path = os.path.normpath(params["path"])
+    excluded_file_ext_regex = _excluded_file_ext_regex(params["exclude_files_re"])
     results = []
     for root, _, files in os.walk(base_path, onerror=handle_walk_errors):
         # Get relative path from our base path
         rel_path = os.path.relpath(root, base_path)
 
         # Check if any parent directory (not the root) is excluded
-        if any(part in EXCLUDED_DIRS for part in rel_path.split(os.sep)):
+        if any(part in params["exclude_dirs"] for part in rel_path.split(os.sep)):
             continue
         for f in files:
             if not re.search(excluded_file_ext_regex, f):
@@ -630,6 +670,8 @@ def run_module():
             choices=list(LOG_PATTERNS.keys()),
             default=list(LOG_PATTERNS.keys()),
         ),
+        exclude_dirs=dict(type="list", elements="str", default=EXCLUDED_DIRS),
+        exclude_files_re=dict(type="list", elements="str", default=EXCLUDED_FILE_EXT),
     )
 
     # seed the result dict in the object
@@ -662,7 +704,9 @@ def run_module():
         # process eligible files individually
         result = crawl(module, module.params)
 
-    if not params["isdir"] and not re.search(excluded_file_ext_regex, params["path"]):
+    if not params["isdir"] and not re.search(
+        _excluded_file_ext_regex(params["exclude_files_re"]), params["path"]
+    ):
         try:
             result = mask_file(module.params)
         except Exception as e:
