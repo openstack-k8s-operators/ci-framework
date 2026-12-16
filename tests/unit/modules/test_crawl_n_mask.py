@@ -21,13 +21,23 @@ class TestCrawlNMask:
             "plugins.modules.crawl_n_mask.Pool"
         ) as mock_pool:
             mock_walk.return_value = expected_files
-            # Mock the Pool context manager and map method
+            # Mock the Pool context manager and starmap method
             mock_pool_instance = MagicMock()
             mock_pool.return_value.__enter__.return_value = mock_pool_instance
-            mock_pool_instance.map.return_value = [True]  # At least one file changed
+            mock_pool_instance.starmap.return_value = [
+                {"changed": True, "strict_pattern_detected": False}
+            ]  # At least one file changed
             module = MagicMock()
-            changed = cnm.crawl(module, test_dir)
-            assert changed
+            result = cnm.crawl(
+                module,
+                {
+                    "path": test_dir,
+                    "strict_patterns": [],
+                    "strict_masking": False,
+                },
+            )
+            assert result["changed"]
+            assert not result["strict_pattern_detected"]
 
     @pytest.mark.parametrize(
         "test_dir, expected_files",
@@ -43,13 +53,22 @@ class TestCrawlNMask:
             "plugins.modules.crawl_n_mask.Pool"
         ) as mock_pool:
             mock_walk.return_value = expected_files
-            # Mock the Pool context manager and map method
+            # Mock the Pool context manager and starmap method
             mock_pool_instance = MagicMock()
             mock_pool.return_value.__enter__.return_value = mock_pool_instance
-            mock_pool_instance.map.return_value = [False]  # No files changed
+            mock_pool_instance.starmap.return_value = [
+                {"changed": False, "strict_pattern_detected": False}
+            ]  # No files changed
             module = MagicMock()
-            changed = cnm.crawl(module, test_dir)
-            assert not changed
+            result = cnm.crawl(
+                module,
+                {
+                    "path": test_dir,
+                    "strict_patterns": [],
+                    "strict_masking": False,
+                },
+            )
+            assert not result["changed"]
 
     def test_get_masked_string_scenario_1(self):
         example_value = "test1234"
@@ -172,8 +191,8 @@ class TestCrawlNMask:
         ],
     )
     def test_mask_log_line(self, input_line, expected_output):
-        result = cnm.mask_log_line(input_line)
-        assert result == expected_output
+        masked_line, _ = cnm.mask_log_line(input_line)
+        assert masked_line == expected_output
 
     def test_should_skip_ansible_line(self):
         assert cnm.should_skip_ansible_line("TASK [Install packages]") == True
@@ -193,10 +212,17 @@ class TestCrawlNMask:
 
         try:
             # Mask the file
-            changed = cnm.mask_file(temp_path)
+            result = cnm.mask_file(
+                {
+                    "path": temp_path,
+                    "strict_patterns": [],
+                    "strict_masking": False,
+                }
+            )
 
             # Verify it was changed
-            assert changed == True
+            assert result["changed"] is True
+            assert result["strict_pattern_detected"] is False
 
             # Read the masked file
             with open(temp_path, "r") as f:
@@ -209,6 +235,9 @@ class TestCrawlNMask:
 
             # Verify normal content is preserved
             assert "normal_config: some_value" in content
+
+            # Verify no temporary file is left behind
+            assert not os.path.exists(temp_path + ".tmp")
 
         finally:
             # Clean up
@@ -224,10 +253,16 @@ class TestCrawlNMask:
 
         try:
             # Mask the file
-            changed = cnm.mask_file(temp_path)
+            result = cnm.mask_file(
+                {
+                    "path": temp_path,
+                    "strict_patterns": [],
+                    "strict_masking": False,
+                }
+            )
 
             # Verify it was not changed
-            assert changed == False
+            assert result["changed"] is False
 
             # Read the file
             with open(temp_path, "r") as f:
@@ -252,7 +287,15 @@ class TestCrawlNMask:
 
         try:
             # Mask the file
-            changed = cnm.mask_file(temp_path)
+            result = cnm.mask_file(
+                {
+                    "path": temp_path,
+                    "strict_patterns": [],
+                    "strict_masking": False,
+                }
+            )
+
+            assert result["changed"] is True
 
             # Read the masked file
             with open(temp_path, "r") as f:
@@ -270,3 +313,62 @@ class TestCrawlNMask:
             # Clean up
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
+
+    def _strictly_mask_file(self, content, strict_patterns):
+        with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".yaml") as f:
+            f.write(content)
+            temp_path = f.name
+        try:
+            result = cnm.mask_file(
+                {
+                    "path": temp_path,
+                    "strict_patterns": strict_patterns,
+                    "strict_masking": True,
+                }
+            )
+            with open(temp_path, "r") as f:
+                masked_content = f.read()
+            return result, masked_content
+        finally:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+    def test_mask_file_strict_wipes_file(self):
+        # Strict masking must replace the whole file content
+        result, content = self._strictly_mask_file(
+            "admin_password: SuperSecret123\nnormal_config: some_value\n",
+            strict_patterns=["plain_key_value"],
+        )
+
+        assert result["changed"] is True
+        assert result["strict_pattern_detected"] is True
+
+        # The file content is replaced by the strict wipe marker
+        assert content == "**** (file masked due to strict pattern match) ****\n"
+
+    def test_mask_file_strict_pattern_not_selected(self):
+        # Strict patterns not in the selected list only mask normally
+        result, content = self._strictly_mask_file(
+            "admin_password: SuperSecret123\n",
+            strict_patterns=["bearer"],
+        )
+
+        assert result["changed"] is True
+        assert result["strict_pattern_detected"] is False
+        assert "SuperSecret123" not in content
+        assert "**********" in content
+
+    def test_mask_file_strict_skips_already_masked(self):
+        # A value masked by a previous run is a no-op substitution:
+        # the pattern matches but nothing changes, so strict masking
+        # must not wipe the file for it
+        result, content = self._strictly_mask_file(
+            "admin_password: Su**********23\nnormal_config: some_value\n",
+            strict_patterns=["plain_key_value"],
+        )
+
+        assert result["changed"] is False
+        assert result["strict_pattern_detected"] is False
+        assert content == (
+            "admin_password: Su**********23\nnormal_config: some_value\n"
+        )
