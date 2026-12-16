@@ -314,8 +314,12 @@ class TestCrawlNMask:
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
 
-    def _strictly_mask_file(self, content, strict_patterns):
-        with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".yaml") as f:
+    def _mask_tmp_file(self, content, strict_patterns, strict_masking=True):
+        # Writes str content as text and bytes content as binary
+        binary = isinstance(content, bytes)
+        with tempfile.NamedTemporaryFile(
+            mode="wb" if binary else "w", delete=False, suffix=".yaml"
+        ) as f:
             f.write(content)
             temp_path = f.name
         try:
@@ -323,10 +327,12 @@ class TestCrawlNMask:
                 {
                     "path": temp_path,
                     "strict_patterns": strict_patterns,
-                    "strict_masking": True,
+                    "strict_masking": strict_masking,
                 }
             )
-            with open(temp_path, "r") as f:
+            # No temporary file may be left behind, whatever the outcome
+            assert not os.path.exists(temp_path + ".tmp")
+            with open(temp_path, "rb" if binary else "r") as f:
                 masked_content = f.read()
             return result, masked_content
         finally:
@@ -335,7 +341,7 @@ class TestCrawlNMask:
 
     def test_mask_file_strict_wipes_file(self):
         # Strict masking must replace the whole file content
-        result, content = self._strictly_mask_file(
+        result, content = self._mask_tmp_file(
             "admin_password: SuperSecret123\nnormal_config: some_value\n",
             strict_patterns=["plain_key_value"],
         )
@@ -348,7 +354,7 @@ class TestCrawlNMask:
 
     def test_mask_file_strict_pattern_not_selected(self):
         # Strict patterns not in the selected list only mask normally
-        result, content = self._strictly_mask_file(
+        result, content = self._mask_tmp_file(
             "admin_password: SuperSecret123\n",
             strict_patterns=["bearer"],
         )
@@ -362,7 +368,7 @@ class TestCrawlNMask:
         # A value masked by a previous run is a no-op substitution:
         # the pattern matches but nothing changes, so strict masking
         # must not wipe the file for it
-        result, content = self._strictly_mask_file(
+        result, content = self._mask_tmp_file(
             "admin_password: Su**********23\nnormal_config: some_value\n",
             strict_patterns=["plain_key_value"],
         )
@@ -372,3 +378,29 @@ class TestCrawlNMask:
         assert content == (
             "admin_password: Su**********23\nnormal_config: some_value\n"
         )
+
+    def test_mask_file_strict_wipes_unreadable_file(self):
+        # A file that cannot be masked (here: not valid UTF-8) must be
+        # wiped when strict masking is enabled
+        result, content = self._mask_tmp_file(
+            b"admin_password: \xff\xfe broken utf-8\n",
+            strict_patterns=[],
+        )
+
+        assert result["changed"] is True
+        assert result["strict_pattern_detected"] is False
+
+        # The unreadable file content is replaced by the strict wipe marker
+        assert content == b"**** (file masked due to strict pattern match) ****\n"
+
+    def test_mask_file_non_strict_leaves_unreadable_file(self):
+        # Without strict masking an unreadable file is left untouched
+        result, content = self._mask_tmp_file(
+            b"admin_password: \xff\xfe broken utf-8\n",
+            strict_patterns=[],
+            strict_masking=False,
+        )
+
+        assert result["changed"] is False
+        assert result["strict_pattern_detected"] is False
+        assert content == b"admin_password: \xff\xfe broken utf-8\n"

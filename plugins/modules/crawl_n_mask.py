@@ -43,6 +43,7 @@ options:
             - Files where any of the strict patterns masks content have
               their whole content replaced by a wipe marker, and the module
               reports strict_pattern_detected so the caller can fail the job.
+            - Files that cannot be masked are wiped as well.
         required: false
         default: False
         type: bool
@@ -117,6 +118,7 @@ import pathlib
 import re
 from multiprocessing import Pool, cpu_count
 from typing import TypedDict
+from pathlib import Path
 
 from ansible.module_utils.basic import AnsibleModule
 
@@ -569,6 +571,15 @@ def mask_log_file_lines(infile, outfile, params) -> Result:
     return result
 
 
+def handle_strictly_mask_file_exception(file_path: Path, temp_path: Path):
+    mode = file_path.stat().st_mode & 0o7777
+    temp_path.write_text(
+        "**** (file masked due to strict pattern match) ****\n", encoding="utf-8"
+    )
+    temp_path.chmod(mode)
+    temp_path.replace(file_path)
+
+
 def mask_file(params: dict) -> Result:
     """
     Create temporary file, replace sensitive string with masked,
@@ -590,9 +601,13 @@ def mask_file(params: dict) -> Result:
     except FileNotFoundError:
         print(f"Warning: File not found (possibly broken symlink): {file_path}")
         return Result(changed=False, strict_pattern_detected=False)
-    except Exception as e:
-        print(f"An unexpected error occurred on masking file {file_path}: {e}")
+    except Exception:
+        print(f"An unexpected error occurred on masking file {file_path}")
         temp_path.unlink(missing_ok=True)
+        if params["strict_masking"]:
+            handle_strictly_mask_file_exception(file_path, temp_path)
+            return Result(changed=True, strict_pattern_detected=False)
+
         return Result(changed=False, strict_pattern_detected=False)
 
 
