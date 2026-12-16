@@ -155,7 +155,7 @@ import os
 import pathlib
 import re
 from multiprocessing import Pool, cpu_count
-from typing import TypedDict
+from typing import Callable, TypedDict
 from pathlib import Path
 
 from ansible.module_utils.basic import AnsibleModule
@@ -395,6 +395,11 @@ def _excluded_file_ext_regex(exclude_files_re):
 QUICK_KEYWORDS = frozenset([key.lower() for key in PROTECT_KEYS])
 
 
+class PatternRule(TypedDict):
+    pattern: re.Pattern[str]
+    replacement: str | Callable[[re.Match[str]], str]
+
+
 class Result(TypedDict):
     """Result returned by the crawl_n_mask module"""
 
@@ -402,42 +407,69 @@ class Result(TypedDict):
     strict_pattern_detected: bool
 
 
-# Pre-compiled regex patterns for log file masking.
-LOG_PATTERNS = {
+# Pre-compiled regex patterns applied by mask_log_line() to mask secrets
+# using the replacement.
+LOG_PATTERNS: dict[str, PatternRule] = {
     # Matches: 'password': 'value' OR \n'password': 'value'
     # Groups: (1=prefix, 2=", 3=key, 4=", 5=space-before, 6=sep, 7=space-after, 8=", 9=value, 10=")
-    "python_dict_quoted": re.compile(
-        r"((?:\s|\\n)*)(['\"])("
-        + "|".join(PROTECT_KEYS)
-        + r")(['\"])(\s*)([:=])(\s*)(['\"])([^'\"]+)(['\"])",
-        re.IGNORECASE,
-    ),
+    "python_dict_quoted": {
+        "pattern": re.compile(
+            r"((?:\s|\\n)*)(['\"])("
+            + "|".join(PROTECT_KEYS)
+            + r")(['\"])(\s*)([:=])(\s*)(['\"])([^'\"]+)(['\"])",
+            re.IGNORECASE,
+        ),
+        "replacement": lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}{m.group(5)}{m.group(6)}{m.group(7)}{m.group(8)}{_get_masked_string(m.group(9))}{m.group(10)}",
+    },
     # Matches: 'password': 123456789 OR \n'password': 123456789
     # Groups: (1=prefix, 2=", 3=key, 4=", 5=space-before, 6=sep, 7=space-after, 8=value)
-    "python_dict_numeric": re.compile(
-        r"((?:\s|\\n)*)(['\"])("
-        + "|".join(PROTECT_KEYS)
-        + r")(['\"])(\s*)(:)(\s*)(\d{6,})",
-        re.IGNORECASE,
-    ),
+    "python_dict_numeric": {
+        "pattern": re.compile(
+            r"((?:\s|\\n)*)(['\"])("
+            + "|".join(PROTECT_KEYS)
+            + r")(['\"])(\s*)(:)(\s*)(\d{6,})",
+            re.IGNORECASE,
+        ),
+        "replacement": lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}{m.group(5)}{m.group(6)}{m.group(7)}{_get_masked_string(m.group(8))}",
+    },
     # Matches: password: value OR netapp_password=secret OR \npassword: value
     # Groups: (1=prefix, 2=key, 3=space-before, 4=sep, 5=space-after,
     # 6=open-quote(optional), 7=value, 8=close-quote(optional))
-    "plain_key_value": re.compile(
-        r"((?:\s|\\n)*)\b("
-        + "|".join(PROTECT_KEYS)
-        + r')\b(\s*)([:=])(\s*)(["\']?)([^\s\\"\']+)(["\']?)',
-        re.IGNORECASE,
-    ),
+    "plain_key_value": {
+        "pattern": re.compile(
+            r"((?:\s|\\n)*)\b("
+            + "|".join(PROTECT_KEYS)
+            + r')\b(\s*)([:=])(\s*)(["\']?)([^\s\\"\']+)(["\']?)',
+            re.IGNORECASE,
+        ),
+        "replacement": lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}{m.group(5)}{m.group(6)}{_get_masked_string(m.group(7))}{m.group(8)}",
+    },
     # Matches: SHA256 tokens (OpenShift style)
-    "sha256_token": re.compile(r"sha256~[A-Za-z0-9_-]+"),
+    # sha256~abc123... -> sha256~**********
+    "sha256_token": {
+        "pattern": re.compile(r"sha256~[A-Za-z0-9_-]+"),
+        "replacement": f"sha256~{MASK_STR}",
+    },
     # Matches: Bearer <token>
-    "bearer": re.compile(r"Bearer\s+[a-zA-Z0-9_-]{20,}", re.IGNORECASE),
+    # Bearer abc123... -> Bearer **********
+    "bearer": {
+        "pattern": re.compile(r"Bearer\s+[a-zA-Z0-9_-]{20,}", re.IGNORECASE),
+        "replacement": f"Bearer {MASK_STR}",
+    },
     # Matches: ://user:pass@host
-    "connection_string": re.compile(
-        r"://([a-zA-Z0-9_-]+):([a-zA-Z0-9_@!#$%^&*]+)@([a-zA-Z0-9.-]+)"
-    ),
-    "openai_secret": re.compile(r"sk\-svcacct\S+|sk\-proj\S+|sk\-admin\S+"),
+    # mysql://user:pas123@localhost:3306/db -> mysql://*****:*******@:3306/db"
+    "connection_string": {
+        "pattern": re.compile(
+            r"://([a-zA-Z0-9_-]+):([a-zA-Z0-9_@!#$%^&*]+)@([a-zA-Z0-9.-]+)"
+        ),
+        "replacement": f"://{MASK_STR}:{MASK_STR}@",
+    },
+    # Matches: sk-svcacct-abcdef... OR sk-proj-abcdef... OR sk-admin-abcdef...
+    # sk-svcacct-abcdef... -> **********
+    "openai_secret": {
+        "pattern": re.compile(r"sk-svcacct\S+|sk-proj\S+|sk-admin\S+"),
+        "replacement": f"{MASK_STR}",
+    },
 }
 
 # Available CPU-1, Max 8
@@ -503,70 +535,26 @@ def mask_log_line(line: str) -> tuple[str, set[str]]:
     """
     masked_patterns = set()
 
-    new_line, count = LOG_PATTERNS["openai_secret"].subn(MASK_STR, line)
+    line_lower = line.lower()
+    has_keyword = any(kw in line_lower for kw in QUICK_KEYWORDS)
+
+    new_line, count = LOG_PATTERNS["openai_secret"]["pattern"].subn(
+        LOG_PATTERNS["openai_secret"]["replacement"], line
+    )
     if count and new_line != line:
         masked_patterns.add("openai_secret")
     line = new_line
 
-    line_lower = line.lower()
-    has_keyword = any(kw in line_lower for kw in QUICK_KEYWORDS)
-
     if not has_keyword:
         return line, masked_patterns
 
-    # Pattern 1: 'password': 'value'
-    # Groups: (1=prefix, 2=", 3=key, 4=", 5=space-before, 6=sep, 7=space-after, 8=", 9=value, 10=")
-    new_line, count = LOG_PATTERNS["python_dict_quoted"].subn(
-        lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}{m.group(5)}{m.group(6)}{m.group(7)}{m.group(8)}{_get_masked_string(m.group(9))}{m.group(10)}",
-        line,
-    )
-    if count and new_line != line:
-        masked_patterns.add("python_dict_quoted")
-    line = new_line
-
-    # Pattern 2: 'password': 123456789
-    # Groups: (1=prefix, 2=", 3=key, 4=", 5=space-before, 6=sep, 7=space-after, 8=value)
-    new_line, count = LOG_PATTERNS["python_dict_numeric"].subn(
-        lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}{m.group(5)}{m.group(6)}{m.group(7)}{_get_masked_string(m.group(8))}",
-        line,
-    )
-    if count and new_line != line:
-        masked_patterns.add("python_dict_numeric")
-    line = new_line
-
-    # Pattern 3: password: value OR password = value
-    # Groups: (1=prefix, 2=key, 3=space-before, 4=sep, 5=space-after,
-    # 6=open-quote(optional), 7=value, 8=close-quote(optional))
-    new_line, count = LOG_PATTERNS["plain_key_value"].subn(
-        lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}{m.group(5)}{m.group(6)}{_get_masked_string(m.group(7))}{m.group(8)}",
-        line,
-    )
-    if count and new_line != line:
-        masked_patterns.add("plain_key_value")
-    line = new_line
-
-    # SHA256 tokens
-    # sha256~abc123... -> sha256~**********
-    new_line, count = LOG_PATTERNS["sha256_token"].subn(f"sha256~{MASK_STR}", line)
-    if count and new_line != line:
-        masked_patterns.add("sha256_token")
-    line = new_line
-
-    # Bearer tokens
-    # Bearer abc123... -> Bearer **********
-    new_line, count = LOG_PATTERNS["bearer"].subn(f"Bearer {MASK_STR}", line)
-    if count and new_line != line:
-        masked_patterns.add("bearer")
-    line = new_line
-
-    # Connection_string tokens
-    # mysql://user:pas123@localhost:3306/db -> mysql://*****:*******@:3306/db"
-    new_line, count = LOG_PATTERNS["connection_string"].subn(
-        f"://{MASK_STR}:{MASK_STR}@", line
-    )
-    if count and new_line != line:
-        masked_patterns.add("connection_string")
-    line = new_line
+    for pattern_name, pattern_rule in LOG_PATTERNS.items():
+        new_line, count = pattern_rule["pattern"].subn(
+            pattern_rule["replacement"], line
+        )
+        if count and new_line != line:
+            masked_patterns.add(pattern_name)
+        line = new_line
 
     return line, masked_patterns
 
@@ -631,9 +619,11 @@ def mask_file(params: dict) -> Result:
     file_path = pathlib.Path(params["path"])
     temp_path = file_path.with_suffix(".tmp")
     try:
-        with file_path.open("r", encoding="utf-8") as infile:
-            with temp_path.open("w", encoding="utf-8") as outfile:
-                result = mask_log_file_lines(infile, outfile, params)
+        with (
+            file_path.open("r", encoding="utf-8") as infile,
+            temp_path.open("w", encoding="utf-8") as outfile,
+        ):
+            result = mask_log_file_lines(infile, outfile, params)
         if result["changed"]:
             temp_path.chmod(file_path.stat().st_mode & 0o7777)
         replace_file(temp_path, file_path, result["changed"])
