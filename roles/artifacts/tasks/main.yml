@@ -103,11 +103,39 @@
 - name: Mask secrets in yaml log files
   when: cifmw_artifacts_mask_logs |bool
   become: true
-  ignore_errors: true  # noqa: ignore-errors
+  ignore_errors: "{{ cifmw_artifacts_crawl_n_mask_ignore_errors }}"
   timeout: 3600
   cifmw.general.crawl_n_mask:
     path: "{{ item }}"
     isdir: true
-  loop:
-    - "{{ cifmw_artifacts_basedir }}/logs"
-    - "{{ cifmw_artifacts_basedir }}/artifacts"
+    strict_masking: "{{ cifmw_artifacts_crawl_n_mask_strict_masking }}"
+    strict_patterns: >-
+      {{ cifmw_artifacts_crawl_n_mask_strict_patterns
+         if cifmw_artifacts_crawl_n_mask_strict_patterns is not none
+         else omit }}
+    exclude_dirs: >-
+      {{ cifmw_artifacts_crawl_n_mask_exclude_dirs
+         if cifmw_artifacts_crawl_n_mask_exclude_dirs is not none
+         else omit }}
+    exclude_files_re: >-
+      {{ cifmw_artifacts_crawl_n_mask_exclude_files_re
+         if cifmw_artifacts_crawl_n_mask_exclude_files_re is not none
+         else omit }}
+  loop: "{{ cifmw_artifacts_crawl_n_mask_dirs }}"
+  register: crawl_n_mask_result
+
+- name: Fail if strict masking detected secrets in gathered logs
+  when: cifmw_artifacts_crawl_n_mask_strict_masking | bool
+  vars:
+    _strict_hits: >-
+      {{ crawl_n_mask_result.results | default([])
+         | rejectattr('strict_pattern_detected', 'equalto', false)
+         | map(attribute='item') | list }}
+  ansible.builtin.assert:
+    that:
+      - _strict_hits | length == 0
+    fail_msg: >-
+      Strict pattern match detected while masking:
+      {{ _strict_hits | join(', ') }}. Failing since
+      cifmw_artifacts_crawl_n_mask_strict_masking
+      is set to true.
