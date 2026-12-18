@@ -1,0 +1,67 @@
+#!/bin/bash
+# Managed by Ansible (edpm_overlay).
+#
+# Drop the duplicate ctlplane address from the overlay veth profile once
+# os-net-config has moved the address onto br-ex. Until then the address
+# must stay on the veth: it is how the controller reaches this node before
+# the EDPM dataplane deploy. With the address on both interfaces the kernel
+# answers ARP on either, and strict rp_filter on the controller can drop
+# the packets.
+#
+# Run by NetworkManager-dispatcher ($1 interface, $2 action); a manual run
+# without arguments is allowed for debugging. Acts only on br-ex up and
+# reapply events. Idempotent: once the veth profile has no IPv4 left, every
+# later event is a no-op. Touches only the veth profile, never the VLAN
+# profiles on top of it or any other connection. Every decision is logged
+# with tag cifmw-vxlan-overlay. Self-contained on purpose (SELinux:
+# dispatcher scripts should not execute files elsewhere in /etc).
+set -u
+
+VETH_IFACE="{{ cifmw_edpm_overlay_iface }}"
+PROFILE="{{ cifmw_edpm_overlay_profile }}"
+BRIDGE="br-ex"
+
+IFACE="${1:-manual}"
+ACTION="${2:-}"
+case "${ACTION:-up}" in
+    up|reapply) ;;
+    *) exit 0 ;;
+esac
+case "$IFACE" in
+    "$BRIDGE"|manual) ;;
+    *) exit 0 ;;
+esac
+
+log() { logger -t cifmw-vxlan-overlay "[$IFACE ${ACTION:-up}] $*"; }
+
+# Guard: act only when br-ex already holds the address the veth still
+# carries. If the veth has none, the cleanup is done (or was never needed);
+# if br-ex does not list it, the dataplane deploy has not moved it yet and
+# the address must stay on the veth.
+ADDR=$(ip -4 -o addr show dev "$VETH_IFACE" scope global |
+    awk '{ split($4, a, "/"); print a[1]; exit }')
+if [ -z "$ADDR" ]; then
+    log "no IPv4 on $VETH_IFACE, nothing to do"
+    exit 0
+fi
+if ! ip -4 -o addr show dev "$BRIDGE" |
+    awk '{ split($4, a, "/"); print a[1] }' | grep -Fxq "$ADDR"; then
+    log "$ADDR is not on $BRIDGE yet, keeping it on $VETH_IFACE"
+    exit 0
+fi
+
+log "dropping duplicate $ADDR from $PROFILE ($VETH_IFACE)"
+if ! out=$(nmcli connection modify "$PROFILE" \
+        ipv4.method disabled ipv4.addresses "" ipv4.gateway "" 2>&1); then
+    log "ERROR nmcli connection modify $PROFILE failed: $out"
+    exit 1
+fi
+if ! out=$(nmcli connection up "$PROFILE" 2>&1); then
+    log "ERROR nmcli connection up $PROFILE failed: $out"
+    exit 1
+fi
+# Best effort: announce the move so the controller relearns the br-ex MAC.
+if command -v arping >/dev/null 2>&1; then
+    arping -c 2 -U -I "$BRIDGE" "$ADDR" || true
+fi
+log "$ADDR now lives only on $BRIDGE"
