@@ -58,7 +58,9 @@ are shared among multiple roles:
 - `cifmw_nfs_target`: (String) The Ansible inventory group where the nfs server is deployed. Defaults to `computes`. Only has an effect if `cifmw_edpm_deploy_nfs` is set to `true`.
 - `cifmw_nfs_network`: (String) The network the deployed nfs server will be accessible from. Defaults to `storage`. Only has an effect if `cifmw_edpm_deploy_nfs` is set to `true`.
 - `cifmw_nfs_shares`: (List) List of the shares that will be setup in the nfs server. Only has an effect if `cifmw_edpm_deploy_nfs` is set to `true`.
-- `cifmw_fips_enabled`: (Bool) Specifies whether FIPS should be enabled in the deployment. Note that not all deployment methods support this functionality. Defaults to `false`.
+- `cifmw_fips_host`: (Bool) Controls hypervisor FIPS setup in supported jobs and whether dev-scripts requires the installer host to run in FIPS mode when installing a FIPS-enabled OpenShift cluster. Does not disable FIPS on an already configured host.
+- `cifmw_fips_guests`: (Bool) Controls FIPS for OpenShift nodes deployed by dev-scripts and EDPM nodes configured by CI Framework templates. Does not affect tenant VMs.
+- `cifmw_fips_enabled`: (Bool) Legacy combined switch. Each new setting defaults independently to this value when omitted, or to `false` if this value is also omitted. Existing deployment paths retain their behavior when neither new setting is supplied.
 - `cifmw_baremetal_hosts`: (Dict) Baremetal nodes environment details. More details [here](../baremetal/01_baremetal_hosts_data.md)
 - `cifmw_deploy_obs` (Bool) Specifies whether to deploy Cluster Observability operator.
 - `cifmw_openshift_api_ip_address` (String) contains the OpenShift API IP address. Note: it is computed internally and should not be user defined.
@@ -74,6 +76,9 @@ are shared among multiple roles:
 - `cifmw_deploy_architecture_args`: (String) additional args and parameters to pass to the deploy-architecture script. Default is `''`.
 - `cifmw_enable_virtual_baremetal_support`: (Bool) Toggle the deployment and configuration of virtual baremetal services. If enabled Sushy Emulator will be deployed to OCP and Libvirt will be configured on the CI-Framework Ansible controller node. Defaults to `false`
 - `cifmw_openshift_setup_enable_operator_catalog_override`: (Bool) Toggles the option to deploy a custom CatalogSource and patch dependent operators to use it. Defaults to `false`
+
+TODO:
+Further explanation of fips split if it works as expected
 
 ```{admonition} Words of caution
 :class: danger
