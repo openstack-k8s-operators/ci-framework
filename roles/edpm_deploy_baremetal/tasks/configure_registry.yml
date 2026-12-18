@@ -1,0 +1,28 @@
+---
+- name: Require the consumer registry address before configuring CRC
+  tags: always
+  ansible.builtin.assert:
+    that:
+      - content_provider_registry_ip | default('') is string
+      - content_provider_registry_ip | default('') | length > 0
+    fail_msg: Consumer registry address is missing from deployment parameters.
+
+- name: Require the existing controller-local CRC inventory
+  tags: always
+  ansible.builtin.assert:
+    that:
+      - hostvars[inventory_hostname].ansible_connection | default('') == 'local'
+      - "'crc' in hostvars"
+      - hostvars['crc'].ansible_host | default('') | length > 0
+      - hostvars['crc'].ansible_ssh_private_key_file | default('') | length > 0
+    fail_msg: CRC inventory is missing or incomplete.
+
+- name: Configure registry trust using the existing CRC connection
+  vars:
+    cifmw_registry_deploy_crc_host: crc
+  ansible.builtin.include_role:
+    name: registry_deploy
+    tasks_from: configure_crc.yml
+    apply:
+      environment:
+        KUBECONFIG: "{{ cifmw_openshift_kubeconfig | default(ansible_user_dir ~ '/.crc/machines/crc/kubeconfig') }}"

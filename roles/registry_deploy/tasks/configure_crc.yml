@@ -1,5 +1,6 @@
 ---
-# noqa: schema[playbook]
+# API calls run on the current host. Optionally configure CRI-O on another host
+# using its existing inventory connection instead of copying API credentials.
 - name: Patch the image.config.openshift.io resource to include insecure registry
   when: content_provider_registry_ip is defined
   ansible.builtin.shell: >-
@@ -47,13 +48,16 @@
   loop: "{{ cifmw_crc_additional_insecure_registries }}"
 
 - name: Ensure registries.conf.d exists
+  delegate_to: "{{ cifmw_registry_deploy_crc_host | default(inventory_hostname) }}"
   become: true
   when: cifmw_crc_registry_mirror_content is defined or content_provider_registry_ip is defined
   ansible.builtin.file:
     path: /etc/containers/registries.conf.d
     state: directory
+    mode: "0755"
 
 - name: Set Insecure registry for content provider
+  delegate_to: "{{ cifmw_registry_deploy_crc_host | default(inventory_hostname) }}"
   become: true
   when: content_provider_registry_ip is defined
   ansible.builtin.blockinfile:
@@ -61,6 +65,7 @@
     insertafter: EOF
     dest: /etc/containers/registries.conf.d/99-insecure-registry.conf
     create: true
+    mode: "0644"
     content: |-
       [[registry]]
       location = "{{ content_provider_registry_ip }}:5001"
@@ -70,6 +75,7 @@
       prefix = ""
 
 - name: Set insecure registry in crio for additional registries
+  delegate_to: "{{ cifmw_registry_deploy_crc_host | default(inventory_hostname) }}"
   become: true
   when: cifmw_crc_additional_insecure_registries is defined
   ansible.builtin.blockinfile:
@@ -78,6 +84,7 @@
     marker: "# ANSIBLE MANAGED BLOCK - additional insecure registry: {{ item }}"
     dest: /etc/containers/registries.conf.d/99-insecure-registry.conf
     create: true
+    mode: "0644"
     content: |-
       [[registry]]
       location = "{{ item }}"
@@ -88,6 +95,7 @@
   loop: "{{ cifmw_crc_additional_insecure_registries }}"
 
 - name: Set registry mirror override
+  delegate_to: "{{ cifmw_registry_deploy_crc_host | default(inventory_hostname) }}"
   when: cifmw_crc_registry_mirror_content is defined
   become: true
   ansible.builtin.blockinfile:
@@ -95,9 +103,11 @@
     insertafter: EOF
     dest: /etc/containers/registries.conf.d/12-override.conf
     create: true
+    mode: "0644"
     content: "{{ cifmw_crc_registry_mirror_content }}"
 
 - name: Restart crio
+  delegate_to: "{{ cifmw_registry_deploy_crc_host | default(inventory_hostname) }}"
   when: >-
     cifmw_crc_registry_mirror_content is defined or
     content_provider_registry_ip is defined or
