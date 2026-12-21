@@ -627,3 +627,281 @@ class TestVerifyPulledReportCrio(ModuleBaseTestCase):
                 verify_pulled_report_crio.run_module()
 
             self.assertIn("Report root must be a mapping", rst.exception.args[0]["msg"])
+
+    def test_bare_id_pull_confirmed_via_checking_status(self):
+        """
+        GIVEN CRI-O >= 4.22 logs where the completion is logged as
+              "Pulled image: <bare image id>" (no URI/digest) and the
+              post-pull "Checking image status" line carries the canonical
+              reference (observed on real OpenShift 4.22 CI runs)
+        WHEN  the module processes the report
+        THEN  the pull is verified as successful with the canonical URI,
+              not misreported as pull_failed
+        """
+        _sha = "1" * 64
+        report_data = {
+            "summary": {
+                "mirror_rules": [
+                    {
+                        "source": "registry.redhat.io/rhoso-operators",
+                        "mirror": (
+                            "quay.io/redhat-user-workloads"
+                            "/openstack-tenant/openstack-18-0-24"
+                        ),
+                    }
+                ]
+            },
+            "images": [
+                {
+                    "image_id": (
+                        "registry.redhat.io/rhoso-operators"
+                        "/nova-rhel9-operator@sha256:" + _sha
+                    ),
+                    "node": "master-0",
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            report_path = os.path.join(td, "pulled_images_report.yaml")
+            output_path = os.path.join(td, "verified.yaml")
+            log_m0 = os.path.join(td, "master-0.crio.log")
+
+            with open(report_path, "w") as f:
+                yaml.safe_dump(
+                    report_data, f, default_flow_style=False, sort_keys=False
+                )
+
+            with open(log_m0, "w") as f:
+                f.write(
+                    'level=info msg="Checking image status: '
+                    "registry.redhat.io/rhoso-operators"
+                    "/nova-rhel9-operator@sha256:" + _sha + '"\n'
+                    'level=info msg="Image registry.redhat.io/rhoso-operators'
+                    "/nova-rhel9-operator@sha256:" + _sha + ' not found"\n'
+                    'level=info msg="Trying to access \\"'
+                    "quay.io/redhat-user-workloads"
+                    "/openstack-tenant/openstack-18-0-24"
+                    "/nova-operator@sha256:" + _sha + '\\""\n'
+                    'level=info msg="Pulled image: '
+                    "d0865bf382497e2fc7b992820cb2d0093cb905e789"
+                    '6be80103ec48ff1a375572"\n'
+                    'level=info msg="Checking image status: '
+                    "registry.redhat.io/rhoso-operators"
+                    "/nova-rhel9-operator@sha256:" + _sha + '"\n'
+                )
+
+            set_module_args(
+                dict(
+                    report_path=report_path,
+                    output_path=output_path,
+                    log_paths=[log_m0],
+                )
+            )
+
+            with self.assertRaises(AnsibleExitJson) as rst:
+                verify_pulled_report_crio.run_module()
+
+            with open(output_path, "r") as f:
+                enriched = yaml.safe_load(f)
+
+            img0 = enriched["images"][0]
+            self.assertEqual(img0["node_verified_image_origin"], "mirror")
+            self.assertEqual(
+                img0["image_fetched_from"],
+                "quay.io/redhat-user-workloads"
+                "/openstack-tenant/openstack-18-0-24/nova-operator",
+            )
+            self.assertEqual(
+                img0["image_canonical_name"],
+                "registry.redhat.io/rhoso-operators/nova-rhel9-operator",
+            )
+            self.assertEqual(
+                img0["verification_reason"],
+                "CRI-O contacted mirror and pull succeeded",
+            )
+
+    def test_hung_pull_stays_pull_failed(self):
+        """
+        GIVEN CRI-O logs where a digest has a cache-miss probe and a
+              "Trying to access" attempt but the pull never completes
+              (hung pull observed on degraded CI networks)
+        WHEN  the module processes the report
+        THEN  the entry is reported as pull_failed, not as pulled
+        """
+        _sha = "2" * 64
+        report_data = {
+            "summary": {"mirror_rules": []},
+            "images": [
+                {
+                    "image_id": (
+                        "registry.redhat.io/rhoso-operators"
+                        "/cinder-rhel9-operator@sha256:" + _sha
+                    ),
+                    "node": "master-0",
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            report_path = os.path.join(td, "pulled_images_report.yaml")
+            output_path = os.path.join(td, "verified.yaml")
+            log_m0 = os.path.join(td, "master-0.crio.log")
+
+            with open(report_path, "w") as f:
+                yaml.safe_dump(
+                    report_data, f, default_flow_style=False, sort_keys=False
+                )
+
+            with open(log_m0, "w") as f:
+                f.write(
+                    'level=info msg="Checking image status: '
+                    "registry.redhat.io/rhoso-operators"
+                    "/cinder-rhel9-operator@sha256:" + _sha + '"\n'
+                    'level=info msg="Neither image nor artfiact '
+                    "registry.redhat.io/rhoso-operators"
+                    "/cinder-rhel9-operator@sha256:" + _sha + ' found"\n'
+                    'level=info msg="Trying to access \\"'
+                    "registry.redhat.io/rhoso-operators"
+                    "/cinder-rhel9-operator@sha256:" + _sha + '\\""\n'
+                )
+
+            set_module_args(
+                dict(
+                    report_path=report_path,
+                    output_path=output_path,
+                    log_paths=[log_m0],
+                )
+            )
+
+            with self.assertRaises(AnsibleExitJson) as rst:
+                verify_pulled_report_crio.run_module()
+
+            with open(output_path, "r") as f:
+                enriched = yaml.safe_load(f)
+
+            img0 = enriched["images"][0]
+            self.assertEqual(img0["node_verified_image_origin"], "pull_failed")
+            self.assertIsNone(img0["image_fetched_from"])
+            self.assertIsNone(img0["image_canonical_name"])
+
+    def test_retry_probe_does_not_fake_completion(self):
+        """
+        GIVEN CRI-O logs where a digest was pulled successfully, then the
+              image was removed and a retried pull starts with a fresh
+              cache-miss probe followed by "not found"
+        WHEN  the module processes the report
+        THEN  the earlier completion is revoked and the entry ends as
+              pull_failed (the retried pull never completed)
+        """
+        _sha = "3" * 64
+        report_data = {
+            "summary": {"mirror_rules": []},
+            "images": [
+                {
+                    "image_id": ("registry.redhat.io/rhoso/app@sha256:" + _sha),
+                    "node": "node-a",
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            report_path = os.path.join(td, "pulled_images_report.yaml")
+            output_path = os.path.join(td, "verified.yaml")
+            log_a = os.path.join(td, "node-a.crio.log")
+
+            with open(report_path, "w") as f:
+                yaml.safe_dump(
+                    report_data, f, default_flow_style=False, sort_keys=False
+                )
+
+            with open(log_a, "w") as f:
+                # First attempt: probe, attempt, completed pull, post-check.
+                f.write(
+                    'level=info msg="Trying to access \\"'
+                    "registry.redhat.io/rhoso/app@sha256:" + _sha + '\\""\n'
+                    'level=info msg="Pulled image: '
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    'aaaaaaaa"\n'
+                    'level=info msg="Checking image status: '
+                    "registry.redhat.io/rhoso/app@sha256:" + _sha + '"\n'
+                )
+                # Image removed; retried pull: cache-miss probe revokes the
+                # tentative completion, new attempt never completes.
+                f.write(
+                    'level=info msg="Checking image status: '
+                    "registry.redhat.io/rhoso/app@sha256:" + _sha + '"\n'
+                    'level=info msg="Image registry.redhat.io/rhoso/app'
+                    "@sha256:" + _sha + ' not found"\n'
+                    'level=info msg="Trying to access \\"'
+                    "registry.redhat.io/rhoso/app@sha256:" + _sha + '\\""\n'
+                )
+
+            set_module_args(
+                dict(
+                    report_path=report_path,
+                    output_path=output_path,
+                    log_paths=[log_a],
+                )
+            )
+
+            with self.assertRaises(AnsibleExitJson) as rst:
+                verify_pulled_report_crio.run_module()
+
+            with open(output_path, "r") as f:
+                enriched = yaml.safe_load(f)
+
+            img0 = enriched["images"][0]
+            self.assertEqual(img0["node_verified_image_origin"], "pull_failed")
+
+    def test_cached_image_without_attempt_stays_unknown(self):
+        """
+        GIVEN CRI-O logs where a digest only has a "Checking image status"
+              line (image already on the node, no pull attempt logged)
+        WHEN  the module processes the report
+        THEN  the entry keeps the cached/unknown classification instead of
+              being faked into a verified pull
+        """
+        _sha = "4" * 64
+        report_data = {
+            "summary": {"mirror_rules": []},
+            "images": [
+                {
+                    "image_id": "registry.redhat.io/rhoso/app@sha256:" + _sha,
+                    "node": "node-a",
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            report_path = os.path.join(td, "pulled_images_report.yaml")
+            output_path = os.path.join(td, "verified.yaml")
+            log_a = os.path.join(td, "node-a.crio.log")
+
+            with open(report_path, "w") as f:
+                yaml.safe_dump(
+                    report_data, f, default_flow_style=False, sort_keys=False
+                )
+
+            with open(log_a, "w") as f:
+                f.write(
+                    'level=info msg="Checking image status: '
+                    "registry.redhat.io/rhoso/app@sha256:" + _sha + '"\n'
+                )
+
+            set_module_args(
+                dict(
+                    report_path=report_path,
+                    output_path=output_path,
+                    log_paths=[log_a],
+                )
+            )
+
+            with self.assertRaises(AnsibleExitJson) as rst:
+                verify_pulled_report_crio.run_module()
+
+            with open(output_path, "r") as f:
+                enriched = yaml.safe_load(f)
+
+            img0 = enriched["images"][0]
+            self.assertEqual(img0["node_verified_image_origin"], "cached/unknown")
