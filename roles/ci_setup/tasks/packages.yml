@@ -68,11 +68,17 @@
     name: "{{ cifmw_ci_setup_packages }}"
     state: latest
 
-- name: Install Ansible tools for local controller operations
+# Kept out of ~/.local/bin so it never shadows another Ansible in PATH, such
+# as the one dev-scripts installs and runs on the hypervisor.
+- name: Install Ansible tools for local operations in a dedicated venv
+  register: _ci_setup_ansible_tools
   ansible.builtin.pip:
-    name: "ansible-core=={{ ansible_version.full }}"
-    executable: /usr/bin/pip3.12
-    extra_args: --user
+    name: "ansible-core=={{ cifmw_ci_setup_ansible_core_version }}"
+    virtualenv: "{{ cifmw_ci_setup_ansible_venv }}"
+    virtualenv_command: /usr/bin/python3.12 -m venv
+  until: _ci_setup_ansible_tools is succeeded
+  retries: 3
+  delay: 10
 
 - name: Gather version of openshift client
   register: _oc_version
