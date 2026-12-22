@@ -92,6 +92,20 @@ You **must** provide either `cifmw_manage_secrets_citoken_file` OR
 
 If you provide neither, or both, it will fail.
 
+The role sets `CI_REGISTRY` to `registry.ci.openshift.org`
+(`cifmw_devscripts_config_defaults`). That registry is backed by `CI_SERVER`
+(app.ci), so the `CI_TOKEN` is enough for the pull-secret login. The
+dev-scripts default, `quay-proxy.ci.openshift.org`, authenticates against
+core-ci since openshift/release#90798 and needs a separate
+`CI_REGISTRY_TOKEN` that local deployments do not have; `validation.sh`
+fails early when it is missing. To use it anyway, override the config:
+
+```yaml
+cifmw_devscripts_config_overrides:
+  ci_registry: "quay-proxy.ci.openshift.org"
+  ci_registry_token: "<core-ci token>"
+```
+
 ##### Token-free (GA) deploys
 
 dev-scripts normally requires a valid `app.ci` `CI_TOKEN`: `validation.sh`
