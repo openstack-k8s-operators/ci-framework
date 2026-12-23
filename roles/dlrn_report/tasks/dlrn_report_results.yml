@@ -10,9 +10,59 @@
   ansible.builtin.set_fact:
     cifmw_repo_setup_promotion: "{{ cifmw_dlrn_report_promote_source }}"
 
+- name: Read the component hash the job was run with
+  when: cifmw_repo_setup_component_name | default('') | length > 0
+  block:
+    - name: Slurp the component repo written during the job
+      ansible.builtin.slurp:
+        src: >-
+          {{ cifmw_dlrn_report_workspace }}/artifacts/repositories/{{ cifmw_repo_setup_component_name
+          }}_{{ cifmw_repo_setup_component_promotion_tag | default('component-ci-testing') }}_delorean.repo
+      register: _dlrn_report_tested_repo
+      failed_when: false
+
+    - name: Extract the tested hash from its baseurl
+      when: _dlrn_report_tested_repo.content is defined
+      ansible.builtin.set_fact:
+        _dlrn_report_tested_hash: >-
+          {{ _dlrn_report_tested_repo.content | b64decode
+             | regex_search('baseurl\s*=\s*\S+/([0-9a-f]{40}_[0-9a-f]{8}(_[0-9a-f]{8}_[0-9a-f]{8})?)(?=\s|$)', '\1')
+             | default([''], true) | first }}
+
 - name: Get hash related data from repo_setup role
   ansible.builtin.include_role:
     name: repo_setup
+
+- name: Compare the tested hash with the hash about to be reported
+  when: _dlrn_report_tested_hash | default('') | length > 0
+  vars:
+    _ext: >-
+      {{ cifmw_repo_setup_extended_hash | default('', true)
+         | regex_replace('^None$', '') }}
+    _reported_hash: >-
+      {{ cifmw_repo_setup_commit_hash }}_{{ cifmw_repo_setup_distro_hash[:8] }}{{
+         ('_' ~ (_ext.split('_') | map('regex_replace', '^(.{8}).*$', '\1') | join('_')))
+         if _ext | length > 0 else '' }}
+  block:
+    - name: Hash mismatch detected
+      when: _dlrn_report_tested_hash != _reported_hash
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: component-ci-testing moved during the job. Tested {{ _dlrn_report_tested_hash }},
+          DLRN now points to {{ _reported_hash }}. Action: {{ cifmw_dlrn_report_hash_mismatch_action }}
+
+    - name: Fail on hash mismatch
+      when:
+        - _dlrn_report_tested_hash != _reported_hash
+        - cifmw_dlrn_report_hash_mismatch_action == 'fail'
+      ansible.builtin.fail:
+        msg: "Not reporting to DLRN: tested hash differs from the hash DLRN points to"
+
+    - name: Skip the report on hash mismatch
+      ansible.builtin.set_fact:
+        _dlrn_report_skip: >-
+          {{ _dlrn_report_tested_hash != _reported_hash
+             and cifmw_dlrn_report_hash_mismatch_action == 'skip' }}
 
 - name: Check currently enabled crypto policies
   become: true
@@ -87,4 +137,6 @@
       'DLRNAPI_USERNAME': cifmw_dlrn_report_dlrnapi_user
       }) }}
   changed_when: true
-  when: cifmw_dlrn_report_result | bool
+  when:
+    - cifmw_dlrn_report_result | bool
+    - not (_dlrn_report_skip | default(false) | bool)
