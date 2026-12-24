@@ -1,0 +1,91 @@
+---
+# Abort stalled image pulls instead of hanging forever.
+#
+# CRI-O's default pull_progress_timeout is 0s: a pull whose connection stalls
+# never errors, never retries, and blocks the pod lifecycle forever. In a
+# recent downstream validation run, three such pulls started in one
+# 3-minute window; they wedged the MCO drain until it failed after an hour
+# ("failed to drain node: <master> after 1 hour") and exhausted the
+# operator-install waits while the rest of the cluster pulled normally.
+#
+# When cifmw_openshift_setup_crio_pull_progress_timeout is set, drop a CRI-O
+# config dropin on every node pool so a stalled pull aborts after the given
+# duration and the kubelet retry gets a fresh connection. The wait for the
+# machine config pools to converge also covers any rollout already in flight
+# (e.g. the trusted-CA config applied earlier in this role), so the operator
+# install phase does not race a drain.
+- name: Apply the CRI-O pull progress timeout dropin to each node pool
+  when:
+    - cifmw_openshift_setup_crio_pull_progress_timeout | length > 0
+  kubernetes.core.k8s:
+    kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
+    api_key: "{{ cifmw_openshift_token | default(omit) }}"
+    context: "{{ cifmw_openshift_context | default(omit) }}"
+    definition:
+      apiVersion: machineconfiguration.openshift.io/v1
+      kind: MachineConfig
+      metadata:
+        labels:
+          machineconfiguration.openshift.io/role: "{{ item }}"
+        name: "99-crio-pull-progress-timeout-{{ item }}"
+      spec:
+        config:
+          ignition:
+            version: 3.2.0
+          storage:
+            files:
+              - path: /etc/crio/crio.conf.d/99-pull-progress-timeout
+                mode: 0644
+                overwrite: true
+                contents:
+                  # [crio.image]
+                  # pull_progress_timeout = "<value>"
+                  source: >-
+                    data:,%5Bcrio.image%5D%0Apull_progress_timeout%20%3D%20%22{{ cifmw_openshift_setup_crio_pull_progress_timeout }}%22%0A
+  loop:
+    - master
+    - worker
+  loop_control:
+    label: "{{ item }}"
+
+- name: Wait for the machine config pools to converge before deploying
+  when:
+    - cifmw_openshift_setup_crio_pull_progress_timeout | length > 0
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
+    api_key: "{{ cifmw_openshift_token | default(omit) }}"
+    context: "{{ cifmw_openshift_context | default(omit) }}"
+    api_version: machineconfiguration.openshift.io/v1
+    kind: MachineConfigPool
+  register: _cifmw_pull_timeout_mcps
+  until:
+    - >-
+      _cifmw_pull_timeout_mcps.resources
+      | selectattr('metadata.name', 'in', ['master', 'worker'])
+      | selectattr('status.conditions', 'defined')
+      | map(attribute='status.conditions')
+      | flatten
+      | selectattr('type', 'equalto', 'Updated')
+      | selectattr('status', 'equalto', 'True')
+      | list
+      | length == 2
+    - >-
+      _cifmw_pull_timeout_mcps.resources
+      | selectattr('metadata.name', 'in', ['master', 'worker'])
+      | selectattr('status.configuration.source', 'defined')
+      | map(attribute='status.configuration.source')
+      | flatten
+      | select('search', '99-crio-pull-progress-timeout-master')
+      | list
+      | length >= 1
+    - >-
+      _cifmw_pull_timeout_mcps.resources
+      | selectattr('metadata.name', 'in', ['master', 'worker'])
+      | selectattr('status.configuration.source', 'defined')
+      | map(attribute='status.configuration.source')
+      | flatten
+      | select('search', '99-crio-pull-progress-timeout-worker')
+      | list
+      | length >= 1
+  retries: 60
+  delay: 30
