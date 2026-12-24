@@ -51,7 +51,10 @@
     config: >-
       {% set output = [] -%}
       {% if inventory_hostname not in ['localhost', 'instance'] -%}
-      {% set _ = output.append(dataset | combine(proxy_data) ) -%}
+      {#- The executor-side entry needs both the proxy and the identity:
+          plain ssh (rsync etc.) only reads the config, unlike ansible
+          which passes the key via -i. -#}
+      {% set _ = output.append(dataset | combine(proxy_data) | combine(ssh_ident)) -%}
       {% endif -%}
       {% set _ = output.append(dataset | combine(ssh_ident)) -%}
       {{ output }}
@@ -92,6 +95,9 @@
     - _cifmw_libvirt_manager_layout.vms[vm_type].start | default(true)
   vars:
     _user: "{{ vm_data.get('user', 'zuul') }}"
+    # Zuul's executor offers its per-run build key via -i, which shadows
+    # the ssh config IdentityFile; force the reproducer key explicitly.
+    ansible_ssh_private_key_file: "{{ lookup('env', 'HOME') }}/.ssh/cifmw_reproducer_key"
   block:
     - name: "Wait for ssh access on {{ vm }}"
       ansible.builtin.wait_for_connection:
