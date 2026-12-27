@@ -72,6 +72,7 @@ supported in libvirt).
 ### Host record parameters
 
 * `cifmw_dnsmasq_host_record`: (List[mapping]) List of host records to add.
+  Set `replace_ips: true` on a `present` record to update its addresses when the ordered names match.
 
 #### Host record mapping
 

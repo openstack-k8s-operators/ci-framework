@@ -14,6 +14,8 @@ bare metal SNO deployments to the `bm_sno` role.
 
 ## Parameters
 
+* `cifmw_reproducer_utility_host_ipv4`: IPv4 address of the hypervisor for the `ipmi.utility`, hypervisor and `virthost` DNS aliases. Defaults to the first host address on the public network.
+
 * `cifmw_reproducer_basedir`: (String) Base directory. Defaults to `cifmw_basedir`, which defaults to `~/ci-framework-data`.
 * `cifmw_reproducer_controller_user`: (String) User on controller-0. Defaults to `ansible_ssh_user` from controller-0's `hostvars` if available, otherwise defaults to `zuul`.
 * `cifmw_reproducer_controller_user_dir`: (String) Controller-0 user's home dir. Defaults to `/home/{{ cifmw_reproducer_controller_user }}`
