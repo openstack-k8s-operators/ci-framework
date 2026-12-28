@@ -216,7 +216,11 @@
           {{
             cifmw_networking_env_definition.instances['controller-0'].networks
           }}
-        cifmw_dnsmasq_host_record:
+        _guest_net: "{{ _controller_net.get(cifmw_libvirt_manager_guest_utility_network | default(''), {}) }}"
+        _guest_ips:
+          - "{{ _guest_net.ip_v4 | default('') }}"
+          - "{{ _guest_net.ip_v6 | default('') }}"
+        _default_records:
           - names:
               - "ipmi.utility"
               - "{{ inventory_hostname }}.utility"
@@ -238,6 +242,11 @@
               - "{{ _controller_net.ctlplane.ip_v4 | default(_controller_net[_pub_net].ip_v4) | default('') }}"
               - "{{ _controller_net.ctlplane.ip_v6 | default(_controller_net[_pub_net].ip_v6) | default('') }}"
             state: present
+        cifmw_dnsmasq_host_record: >-
+          {{ [_default_records[0], _default_records[1] | combine({'state': 'absent'}),
+              _default_records[1] | combine({'ips': _guest_ips})]
+             if _guest_ips | select | list and _guest_ips != _default_records[1].ips
+             else _default_records }}
       ansible.builtin.include_role:
         name: "dnsmasq"
         tasks_from: "manage_host_record.yml"

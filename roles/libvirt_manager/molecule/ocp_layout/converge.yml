@@ -228,3 +228,28 @@
             msg: >-
               Expected vlan {{ item }} not found in libvirt firewall zone
           loop: "{{ _vlan_interfaces }}"
+
+    - name: Switch guest aliases to the public network on the existing layout
+      vars:
+        cifmw_libvirt_manager_guest_utility_network: public
+      ansible.builtin.include_role:
+        name: libvirt_manager
+        tasks_from: create_dns_records.yml
+
+    - name: Reload DNS before checking the updated records
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check guest aliases moved without changing other records
+      vars:
+        _checks:
+          master-0.utility: 192.168.110.10
+          ocp-0.utility: 192.168.110.10
+          master-0.instance: 192.168.110.10
+          master-1.utility: 192.168.110.11
+          master-2.utility: 192.168.110.12
+          master-0.ctlplane.local: 192.168.140.10
+          ipmi.utility: 192.168.110.1
+      ansible.builtin.assert:
+        that:
+          - query('community.general.dig', item.key) == [item.value]
+      loop: "{{ _checks | dict2items }}"

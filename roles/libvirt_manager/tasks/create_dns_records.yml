@@ -1,7 +1,8 @@
 ---
-- name: Initialize empty _lm_dhcp_entries fact
+- name: Initialize guest DHCP and DNS records
   ansible.builtin.set_fact:
     _lm_dhcp_entries: []
+    _vm_records: []
 
 # We match ^ctlplane networks mostly for the DCN case,
 # where they have multiple ctlplane networks in the form:
@@ -43,6 +44,10 @@
             (_ctlplane_net | length > 0 ) |
             ternary(_ctlplane_net, _pub_net_data)
           }}
+        _guest_net: "{{ vm.value.networks.get(cifmw_libvirt_manager_guest_utility_network | default(''), {}) }}"
+        _guest_ips:
+          - "{{ _guest_net.ip_v4 | default('') }}"
+          - "{{ _guest_net.ip_v6 | default('') }}"
         _ocp_name: >-
           {{
             vm.key |
@@ -72,6 +77,10 @@
               - "{{ _utility_net.0.value.ip_v6 | default('') }}"
             state: present
         _entry: >-
+          {%- if _guest_ips | select | list and _guest_ips != _utility[0].ips -%}
+          {%- set _utility = [_utility[0] | combine({'state': 'absent'}),
+                              _utility[0] | combine({'ips': _guest_ips})] -%}
+          {%- endif -%}
           {%- for network in vm.value.networks | dict2items -%}
           {%- set _fqdn = [_hostname, network.key, _domain] | join('.') -%}
           {%- set _compat_fqdn = [_compat_name, network.key, _domain] |
@@ -84,7 +93,7 @@
           {%- endfor -%}
           {{ _utility }}
       ansible.builtin.set_fact:
-        _vm_records: "{{ _vm_records | default([]) + _entry }}"
+        _vm_records: "{{ _vm_records + _entry }}"
       loop: "{{ cifmw_networking_env_definition.instances | dict2items }}"
       loop_control:
         loop_var: vm
