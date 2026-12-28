@@ -1,0 +1,85 @@
+---
+# Route CRI-O image pulls through a proxy.
+#
+# CRI-O image pulls honor the standard HTTP_PROXY/HTTPS_PROXY/NO_PROXY
+# environment variables (read by the containers/image library from the
+# crio.service systemd unit) - the same mechanism the MCO uses for the
+# cluster-wide Proxy object. When a proxy is configured, drop a systemd
+# dropin on every node pool so registry traffic goes through it. This is
+# an alternative way to unblock image pulls on networks that can only
+# reach external registries through a proxy.
+#
+# The wait for the machine config pools to converge also covers any
+# rollout already in flight (e.g. the trusted-CA config applied earlier
+# in this role), so the operator install phase does not race a drain.
+- name: Apply the CRI-O image pull proxy dropin to each node pool
+  when: >-
+    cifmw_openshift_setup_crio_http_proxy | length > 0
+    or cifmw_openshift_setup_crio_https_proxy | length > 0
+  vars:
+    _cifmw_crio_proxy_dropin: |-
+      [Service]
+      {{ 'Environment=HTTP_PROXY=' ~ cifmw_openshift_setup_crio_http_proxy if cifmw_openshift_setup_crio_http_proxy | length > 0 }}
+      {{ 'Environment=HTTPS_PROXY=' ~ cifmw_openshift_setup_crio_https_proxy if cifmw_openshift_setup_crio_https_proxy | length > 0 }}
+      {{ 'Environment=NO_PROXY=' ~ cifmw_openshift_setup_crio_no_proxy if cifmw_openshift_setup_crio_no_proxy | length > 0 }}
+  kubernetes.core.k8s:
+    kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
+    api_key: "{{ cifmw_openshift_token | default(omit) }}"
+    context: "{{ cifmw_openshift_context | default(omit) }}"
+    definition:
+      apiVersion: machineconfiguration.openshift.io/v1
+      kind: MachineConfig
+      metadata:
+        labels:
+          machineconfiguration.openshift.io/role: "{{ item }}"
+        name: "99-crio-image-pull-proxy-{{ item }}"
+      spec:
+        config:
+          ignition:
+            version: 3.2.0
+          storage:
+            files:
+              - path: /etc/systemd/system/crio.service.d/99-image-pull-proxy.conf
+                mode: 420  # 0644, decimal for the Ignition schema
+                overwrite: true
+                contents:
+                  source: "data:text/plain;base64,{{ _cifmw_crio_proxy_dropin | b64encode }}"
+  loop:
+    - master
+    - worker
+  loop_control:
+    label: "{{ item }}"
+
+- name: Wait for the machine config pools to converge before deploying
+  when: >-
+    cifmw_openshift_setup_crio_http_proxy | length > 0
+    or cifmw_openshift_setup_crio_https_proxy | length > 0
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
+    api_key: "{{ cifmw_openshift_token | default(omit) }}"
+    context: "{{ cifmw_openshift_context | default(omit) }}"
+    api_version: machineconfiguration.openshift.io/v1
+    kind: MachineConfigPool
+  register: _cifmw_crio_proxy_mcps
+  until:
+    - >-
+      _cifmw_crio_proxy_mcps.resources
+      | selectattr('metadata.name', 'in', ['master', 'worker'])
+      | selectattr('status.conditions', 'defined')
+      | map(attribute='status.conditions')
+      | flatten
+      | selectattr('type', 'equalto', 'Updated')
+      | selectattr('status', 'equalto', 'True')
+      | list
+      | length == 2
+    - >-
+      _cifmw_crio_proxy_mcps.resources
+      | selectattr('metadata.name', 'in', ['master', 'worker'])
+      | selectattr('status.configuration.source', 'defined')
+      | map(attribute='status.configuration.source')
+      | flatten
+      | map(attribute='name')
+      | intersect(['99-crio-image-pull-proxy-master', '99-crio-image-pull-proxy-worker'])
+      | length == 2
+  retries: 60
+  delay: 60
