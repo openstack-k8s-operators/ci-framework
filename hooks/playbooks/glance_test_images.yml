@@ -1,0 +1,99 @@
+# Create pod and upload os-test-images 
+---
+- name: Create PVC, Pod, and upload necessary files
+  hosts: "{{ cifmw_target_hook_host | default('localhost') }}"
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ cifmw_openshift_kubeconfig }}"
+    PATH: "{{ cifmw_path }}:{{ ansible_env.PATH }}:/usr/bin"
+  vars:
+    file_loader_pod_name: tempest-file-loader
+    pvc_name: glance-data-pvc
+    volume_name: glance-data-volume
+    container_path: /var/lib/os-test-images
+    path_with_images:
+      - "{{ cifmw_basedir }}/os-test-images/"
+
+  tasks:
+    - name: Verify qemu-img, mkisofs, and parted are present
+      become: true
+      ansible.builtin.package:
+        name:
+          - qemu-img
+          - mkisofs
+          - parted
+          - git
+        state: present
+
+    - name: Create PersistentVolumeClaim
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: "{{ pvc_name }}"
+            namespace: openstack
+          spec:
+            storageClassName: local-storage
+            accessModes:
+              - ReadWriteOnce
+            resources:
+              requests:
+                storage: 5Gi
+
+    - name: Create pod with mounted PVC
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: "{{ file_loader_pod_name }}"
+            namespace: openstack
+          spec:
+            containers:
+              - name: loader
+                image: quay.io/quay/busybox
+                command: ["/bin/sh", "-c", "sleep infinity"]
+                volumeMounts:
+                  - name: "{{ volume_name }}"
+                    mountPath: "{{ container_path }}"
+            volumes:
+              - name: "{{ volume_name }}"
+                persistentVolumeClaim:
+                  claimName: "{{ pvc_name }}"
+
+    - name: Wait for pod to become Ready
+      ansible.builtin.shell: |
+        oc wait --for=condition=Ready pod/{{ file_loader_pod_name }} -n openstack --timeout=120s
+      register: wait_result
+      failed_when: "'condition met' not in wait_result.stdout"
+      changed_when: false
+
+    - name: Clone os-test-images
+      ansible.builtin.git:
+        repo: https://opendev.org/openstack/os-test-images.git
+        dest: "{{ cifmw_basedir }}/os-test-images"
+        version: master
+
+    - name: Use provided repo to generate test images
+      ansible.builtin.command:
+        cmd: >-
+          python {{ cifmw_basedir }}/os-test-images/generate.py
+           --output {{ cifmw_basedir }}/os-test-images/
+           {{ cifmw_basedir }}/os-test-images/manifest.yaml
+      changed_when: false
+
+    - name: Copy necessary files to pod's mounted volume
+      ansible.builtin.shell: |
+        oc cp {{ item }} openstack/{{ file_loader_pod_name }}:{{ container_path }}/
+      loop: "{{ path_with_images }}"
+      changed_when: false
+
+    - name: Delete the file loader pod
+      kubernetes.core.k8s:
+        state: absent
+        kind: Pod
+        name: "{{ file_loader_pod_name }}"
+        namespace: openstack
