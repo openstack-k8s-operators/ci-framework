@@ -29,6 +29,13 @@ description:
   - Reads the YAML produced by the env_op_images pulled-images report role task.
   - "Parses CRI-O journal lines for both C(msg=\"Trying to access\") and
     C(msg=\"Pulled image: ...@sha256:...\") entries."
+  - "CRI-O versions >= 4.22 log pull completions as
+    C(msg=\"Pulled image: <bare image id>\") without the reference URI or
+    manifest digest.  For those, the post-pull
+    C(msg=\"Checking image status: ...@sha256:...\") line is used as the
+    completion signal; a completion inferred from it is revoked when a
+    C(... not found) line for the same digest follows (cache-miss probe
+    or retried pull)."
   - "CRI-O always reports the canonical source registry in C(Pulled image)
     lines even when the image was fetched from a mirror.  The
     C(Trying to access) lines show which registries CRI-O actually
@@ -131,6 +138,21 @@ PULLED_PATTERN = re.compile(
 TRYING_PATTERN = re.compile(
     r'msg="Trying to access \\"(?P<tried_uri>[^@\s]+)@(?P<id>sha256:[a-f0-9]+)\\"'
 )
+# CRI-O >= 4.22 logs pull completions as `Pulled image: <bare image id>`
+# without the reference URI or the manifest digest, so PULLED_PATTERN never
+# matches them.  The post-pull `Checking image status: <uri>@<digest>` line
+# carries the canonical reference and fires right after such a completion,
+# so it serves as the completion signal for those CRI-O versions.
+CHECKING_PATTERN = re.compile(
+    r'msg="Checking image status: '
+    r'(?P<checked_uri>[^@\s"]+)@(?P<id>sha256:[a-f0-9]+)"'
+)
+# A `Checking image status` probe for an image not present on the node yet
+# (the cache-miss check that precedes a pull attempt) is immediately
+# followed by a `... not found` line.  Those lines revoke a tentative
+# completion inferred from a checking probe, so a pull that was retried
+# after a failure is not misreported as successful.
+NOT_FOUND_PATTERN = re.compile(r'@(?P<id>sha256:[a-f0-9]+) (?:not )?found"')
 SHA256_PATTERN = re.compile(r"sha256:[a-f0-9]+")
 
 
@@ -195,7 +217,12 @@ def _collect_log_evidence(paths, module):
 
     Each digest maps to ``{"tried_uri": ..., "pulled_uri": ...}``.
     "Trying to access" is the authoritative source for which registry was
-    contacted; "Pulled image" always carries the canonical name.
+    contacted; "Pulled image" always carries the canonical name.  On CRI-O
+    versions that log ``Pulled image: <bare image id>`` (no URI/digest), the
+    post-pull ``Checking image status: <uri>@<digest>`` line is used as the
+    completion signal instead; a completion inferred that way is revoked if
+    a ``... not found`` line for the same digest follows (cache-miss probe
+    or a retried pull).
 
     Returns:
         per_node: ``{node_name: {digest: {"tried_uri": str|None, "pulled_uri": str|None}}}``
@@ -230,16 +257,59 @@ def _collect_log_evidence(paths, module):
                             digest, {"tried_uri": None, "pulled_uri": None}
                         )
                         node_entry["pulled_uri"] = pulled.group("pulled_uri")
+                        node_entry.pop("_pulled_via_check", None)
                         global_entry = global_evidence.setdefault(
                             digest, [{"tried_uri": None, "pulled_uri": None}, node]
                         )
                         global_entry[0]["pulled_uri"] = pulled.group("pulled_uri")
+                        global_entry[0].pop("_pulled_via_check", None)
                         if global_entry[1] is None:
                             global_entry[1] = node
+                        continue
+
+                    checking = CHECKING_PATTERN.search(line)
+                    if checking:
+                        digest = checking.group("id")
+                        # Only trust a "Checking image status" line for a
+                        # digest whose pull attempt was already seen: the
+                        # cache-miss probe that precedes a pull happens
+                        # before any "Trying to access" line for that
+                        # digest, while the post-pull check happens after.
+                        node_entry = node_ev.get(digest)
+                        if node_entry is not None:
+                            node_entry["pulled_uri"] = checking.group("checked_uri")
+                            node_entry["_pulled_via_check"] = True
+                            global_entry = global_evidence.get(digest)
+                            if global_entry is not None:
+                                global_entry[0]["pulled_uri"] = checking.group(
+                                    "checked_uri"
+                                )
+                                global_entry[0]["_pulled_via_check"] = True
+                        continue
+
+                    not_found = NOT_FOUND_PATTERN.search(line)
+                    if not_found:
+                        digest = not_found.group("id")
+                        node_entry = node_ev.get(digest)
+                        if node_entry is not None and node_entry.pop(
+                            "_pulled_via_check", False
+                        ):
+                            node_entry["pulled_uri"] = None
+                        global_entry = global_evidence.get(digest)
+                        if global_entry is not None and global_entry[0].pop(
+                            "_pulled_via_check", False
+                        ):
+                            global_entry[0]["pulled_uri"] = None
         except IOError as exc:
             module.fail_json(
                 msg="Cannot read CRI-O log file {0}: {1}".format(path, str(exc))
             )
+    # Strip the internal book-keeping key before handing evidence back.
+    for node_ev_dict in per_node.values():
+        for entry in node_ev_dict.values():
+            entry.pop("_pulled_via_check", None)
+    for entry_and_node in global_evidence.values():
+        entry_and_node[0].pop("_pulled_via_check", None)
     return per_node, global_evidence
 
 
