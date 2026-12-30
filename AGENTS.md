@@ -11,7 +11,7 @@ The upstream repository lives at
 
 ## Tech stack
 
-- **Ansible** collection (requires `ansible-core >= 2.15`).
+- **Ansible** collection; CI runs `ansible-core` 2.16 on Python 3.12.
 - **Python 3** modules and plugins under `plugins/`.
 - **Molecule** + Podman for per-role testing.
 - **ansible-test** for unit, sanity, and integration tests on plugins.

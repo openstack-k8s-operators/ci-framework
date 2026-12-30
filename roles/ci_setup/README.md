@@ -17,6 +17,14 @@ Ensure you have the needed directories and packages for the rest of the tasks.
 - `cifmw_ci_setup_yum_repos` (list) List of dicts holding information on the repos to be enabled.
 - `cifmw_ci_setup_oc_install_path`: (String) Path where the OCP client binary should be placed. Defaults to `~/bin`.
 * `cifmw_ci_setup_epel_pkgs`: (List) List of packages to install from EPEL. Defaults to `[]`.
+- `cifmw_ci_setup_ansible_core_version`: (String) ansible-core version
+  installed in `cifmw_ci_setup_ansible_venv` for local operations on the host,
+  such as the `ansible-inventory` call of the `libvirt_manager` role. Must match
+  the pin in `common-requirements.txt`. Defaults to `2.16.19`.
+- `cifmw_ci_setup_ansible_venv`: (String) Python 3.12 virtual environment for
+  those tools. It is not added to `PATH`, so it does not shadow other Ansible
+  installations, such as the one dev-scripts runs. Defaults to
+  `cifmw_ci_setup_basedir/venv/ansible-tools`.
 
 ## Example of cifmw_ci_setup_yum_repos
 

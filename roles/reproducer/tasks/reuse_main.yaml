@@ -119,6 +119,33 @@
             src: "motd.j2"
             mode: "0644"
 
+        # A reused controller-0 may predate the Python 3.12 controller runtime
+        # that configure_controller.yml installs on new environments.
+        - name: Install the controller Python runtime packages
+          become: true
+          ansible.builtin.package:
+            name:
+              - gcc
+              - python3.12
+              - python3.12-devel
+              - python3.12-pip
+            state: present
+
+        - name: Install ansible dependencies
+          register: _reuse_controller_dependencies
+          ansible.builtin.pip:
+            requirements: "{{ _cifmw_reproducer_framework_location }}/common-requirements.txt"
+            executable: /usr/bin/pip3.12
+
+        - name: Install Kubernetes dependencies for the system module interpreter
+          ansible.builtin.pip:
+            name:
+              - kubernetes
+              - kubernetes-validate
+              - oauthlib
+            executable: /usr/bin/pip3
+            extra_args: "--user --constraint {{ _reuse_controller_dependencies.requirements | quote }}"
+
         - name: Rotate ansible-bootstrap logs
           tags:
             - always
@@ -141,6 +168,7 @@
         - name: Install dev tools from install_yamls on controller-0
           environment:
             ANSIBLE_LOG_PATH: "~/ansible-bootstrap.log"
+            PATH: "{{ cifmw_reproducer_controller_user_dir }}/.local/bin:{{ ansible_env.PATH }}"
           vars:
             _devsetup_path: >-
               {{
