@@ -1,0 +1,85 @@
+---
+# Phase 2 removes the operators (and, through olm.yaml, the OpenStack
+# namespace). Any object in the namespace that is still being deleted at that
+# point keeps its finalizers forever, because the controllers that would
+# remove them are gone, and the namespace hangs in "Terminating".
+#
+# Deleting the OpenStackControlPlane cascades through several levels of
+# owned CRs (e.g. Glance -> GlanceAPI -> KeystoneEndpoint, or
+# KeystoneAPI -> MariaDBAccount/TransportURL), each finalized by its own
+# operator. Make sure that cascade has finished before moving on.
+#
+# Only wait here; do not delete with propagationPolicy=Foreground instead.
+# Foreground adds a "foregroundDeletion" finalizer to every owner in the
+# tree, and keystone-operator's reconcileDelete returns early while
+# KeystoneAPI carries any finalizer but its own, so it never releases its
+# MariaDBAccount/MariaDBDatabase/Memcached and the deletion deadlocks.
+- name: Discover namespaced API resources
+  environment:
+    KUBECONFIG: "{{ cifmw_openshift_kubeconfig }}"
+    PATH: "{{ cifmw_path }}"
+  ansible.builtin.command:
+    cmd: oc api-resources --namespaced=true --verbs=list -o name
+  changed_when: false
+  register: _cleanup_openstack_api_resources
+
+- name: Wait for operator-managed objects pending deletion
+  vars:
+    _cleanup_openstack_watched_resources: >-
+      {{
+        _cleanup_openstack_api_resources.stdout_lines |
+        select('search', cifmw_cleanup_openstack_pending_api_groups_regex) |
+        list
+      }}
+  when: _cleanup_openstack_watched_resources | length > 0
+  environment:
+    KUBECONFIG: "{{ cifmw_openshift_kubeconfig }}"
+    PATH: "{{ cifmw_path }}"
+  ansible.builtin.command:
+    cmd: >-
+      oc get {{ _cleanup_openstack_watched_resources | join(',') }}
+      --namespace {{ cifmw_openstack_namespace }}
+      -o json
+  changed_when: false
+  register: _cleanup_openstack_pending
+  retries: "{{ cifmw_cleanup_openstack_pending_retries }}"
+  delay: "{{ cifmw_cleanup_openstack_pending_delay }}"
+  # failed_when is false so the next task can report what is stuck; use rc
+  # to tell an API error apart from "nothing pending".
+  until:
+    - _cleanup_openstack_pending.rc == 0
+    - >-
+      ((_cleanup_openstack_pending.stdout | default('', true) or '{"items": []}') |
+      from_json)['items'] |
+      selectattr('metadata.deletionTimestamp', 'defined') |
+      list | length == 0
+  failed_when: false
+
+- name: Fail if objects are still pending deletion
+  vars:
+    _cleanup_openstack_stuck: >-
+      {{
+        [] if _cleanup_openstack_pending.rc != 0 else
+        ((_cleanup_openstack_pending.stdout | default('', true) or '{"items": []}') |
+        from_json)['items'] |
+        selectattr('metadata.deletionTimestamp', 'defined') |
+        list
+      }}
+  when:
+    - _cleanup_openstack_pending is not skipped
+    - _cleanup_openstack_pending.rc != 0 or _cleanup_openstack_stuck | length > 0
+  ansible.builtin.fail:
+    msg: >-
+      {% if _cleanup_openstack_pending.rc != 0 %}
+      Could not check namespace {{ cifmw_openstack_namespace }} for objects
+      pending deletion before removing the operators:
+      {{ _cleanup_openstack_pending.stderr | default('') }}
+      {% else %}
+      Objects in namespace {{ cifmw_openstack_namespace }} are still pending
+      deletion; removing the operators now would leave their finalizers
+      behind and the namespace stuck in Terminating:
+      {% for item in _cleanup_openstack_stuck %}
+      {{ item.kind }}/{{ item.metadata.name }}
+      finalizers={{ item.metadata.finalizers | default([]) | join(',') }};
+      {% endfor %}
+      {% endif %}
