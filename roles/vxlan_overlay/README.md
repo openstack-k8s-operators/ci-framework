@@ -51,7 +51,7 @@ All inputs below have the prefix `cifmw_vxlan_overlay_`.
 | `iface`, `peer_iface`, `bridge`, `tunnel_prefix` | Device names or prefix: `nic2`, `nic2-p`, `br-ovl`, and `ovl-`. |
 | `gateway`, `firewall_zone` | The hub provides the default network's gateway and NAT by default. Overlay profiles use the `trusted` firewalld zone. |
 | `policy_routing`, `route_table`, `rule_priority` | Policy routing is off by default. When enabled, reserve table `6082` and rule priorities `1082` and `1083` (the configured priority and the next one). |
-| `edpm_hosts`, `edpm_kustomize` | The `computes` group by default. The role writes an EDPM dataplane kustomization by default when there are EDPM hosts. |
+| `edpm_hosts`, `edpm_kustomize` | The `computes` group by default. The role writes an EDPM dataplane kustomization by default when there are EDPM hosts. On EDPM hosts it also installs (via `edpm_overlay`) a NetworkManager dispatcher script that drops the duplicate ctlplane address from the veth profile once br-ex holds it; see the `edpm_overlay` role. |
 | `edpm_kustomize_host`, `edpm_kustomize_dir`, `edpm_kustomize_file` | Write it on `controller` under `~/ci-framework-data/artifacts/manifests/kustomizations/dataplane` as `90-kustomize-cifmw-vxlan-overlay.yaml`. |
 | `edpm_kustomize_nodesets` | Name regex for dataplane node sets to patch. `.*` matches all; restrict it if any node set contains hosts outside `edpm_hosts`. |
 | `unit`, `ovs_unit`, `script` | Transport unit `cifmw-vxlan-overlay`, OVS integration unit `cifmw-vxlan-overlay-ovs`, and transport script `/etc/ci/env/cifmw-vxlan-overlay.sh`. |
