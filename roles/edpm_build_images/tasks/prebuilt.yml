@@ -1,0 +1,35 @@
+---
+- name: Require an explicit source image and artifact tag
+  tags: always
+  ansible.builtin.assert:
+    that:
+      - cifmw_edpm_build_images_bootc_source_image | length > 0
+      - cifmw_edpm_build_images_tag | length > 0
+
+- name: Convert and publish a prebuilt bootc image on the deployment controller
+  vars:
+    cifmw_edpm_build_images_via_rpm: false
+    cifmw_edpm_build_images_all: false
+    cifmw_edpm_build_images_hardened_uefi: false
+    cifmw_edpm_build_images_ironic_python_agent: false
+    cifmw_edpm_build_images_bootc: true
+    cifmw_edpm_build_images_host_packages:
+      - buildah
+    cifmw_edpm_build_images_push_registry: "{{ cifmw_rp_registry_ip }}:5001"
+    cifmw_edpm_build_images_push_registry_namespace: ""
+  block:
+    - name: Deploy a disk registry on this consumer
+      ansible.builtin.include_role:
+        name: registry_deploy
+
+    - name: Install bootc packaging dependencies
+      ansible.builtin.import_tasks: install.yml
+
+    - name: Convert the published bootc image and package the qcow2 disk
+      ansible.builtin.import_tasks: bootc.yml
+
+    - name: Publish and smoke test the packaged disk
+      ansible.builtin.import_tasks: post.yaml
+
+    - name: Prepare the deployment handoff
+      ansible.builtin.import_tasks: bootc_handoff.yml
