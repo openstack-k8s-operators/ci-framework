@@ -1,0 +1,59 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+# 'podman rm --force' may kill the container process but fail to complete
+# the removal, leaving the container in 'Exited' state (a known failure
+# mode on cgroup v1 hosts). The module call below is bounded by async, a
+# timeout-guarded 'podman rm -f' fallback follows, and the role fails
+# loudly instead of hanging if the container survives both attempts.
+
+- name: Stop and remove vbmc container
+  containers.podman.podman_container:
+    name: "{{ cifmw_virtualbmc_container_name }}"
+    state: absent
+  async: 60
+  poll: 5
+  ignore_errors: true  # noqa: ignore-errors
+  register: _vbmc_container_rm
+
+- name: Force remove vbmc container if the module attempt failed
+  when: _vbmc_container_rm is failed
+  ansible.builtin.command:
+    cmd: >-
+      timeout --kill-after=15s 60s
+      podman rm -f {{ cifmw_virtualbmc_container_name }}
+  changed_when: true
+  failed_when: false
+  register: _vbmc_container_rm_force
+
+- name: Check if the vbmc container is still present
+  containers.podman.podman_container_info:
+    name: "{{ cifmw_virtualbmc_container_name }}"
+  register: _vbmc_container_info
+
+- name: Fail if the vbmc container could not be removed
+  when: _vbmc_container_info.containers | length > 0
+  ansible.builtin.fail:
+    msg: >-
+      The {{ cifmw_virtualbmc_container_name }} container is still present
+      after the removal attempts. 'podman rm --force' can kill the
+      container process yet fail to complete the removal (seen on cgroup
+      v1 hosts). Inspect 'podman ps -a' and the journal on the host,
+      remove the container manually, then re-run.
+
+- name: Record that the vbmc container was removed
+  ansible.builtin.set_fact:
+    _vbmc_removal_succeeded: true
