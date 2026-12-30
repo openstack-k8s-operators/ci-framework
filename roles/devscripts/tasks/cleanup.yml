@@ -94,3 +94,24 @@
           loop: "{{ _found_imgs.files }}"
           loop_control:
             label: "{{ item.path }}"
+
+    - name: Re-apply host network state wiped by dev-scripts clean
+      # dev-scripts "make clean" tears down the provisioning bridge
+      # (nmcli con del + ip link del + removal of the nmconnection
+      # profile) that ci_nmstate created during prepare_networking.
+      # With NODES_PLATFORM=baremetal, 02_configure_host.sh exits
+      # before the MANAGE_PRO_BRIDGE block that would re-create it,
+      # so the deployment would run without the provisioning network
+      # and hang in 04_setup_ironic. The instance config fact only
+      # exists mid-deployment, not during reproducer-clean runs, so
+      # standalone cleanups are not affected.
+      vars:
+        cifmw_ci_nmstate_unmanaged_node_config: >-
+          {{ cifmw_ci_nmstate_instance_config[inventory_hostname] }}
+        cifmw_ci_nmstate_unmanaged_host: "{{ inventory_hostname }}"
+      when:
+        - cifmw_ci_nmstate_instance_config is defined
+        - cifmw_ci_nmstate_instance_config[inventory_hostname] is defined
+      ansible.builtin.include_role:
+        name: ci_nmstate
+        tasks_from: nmstate_unmanaged_provision_node.yml
