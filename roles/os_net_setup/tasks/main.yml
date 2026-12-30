@@ -9,11 +9,15 @@
     - name: Delete existing subnets
       ansible.builtin.shell: |
         set -euxo pipefail
-        if [ $(oc exec -n  {{ cifmw_os_net_setup_namespace }} openstackclient -- \
-        openstack subnet list --network {{ item.0.name }} -c Name -f value | \
-        grep -c {{ item.1.name }}) != 0 ];then
-          oc exec -n {{ cifmw_os_net_setup_namespace }} openstackclient -- \
-          openstack subnet delete {{ item.1.name }}
+        _STALE=$(oc exec -n  {{ cifmw_os_net_setup_namespace }} openstackclient -- \
+        openstack subnet list --network {{ item.0.name }} -f json | \
+        jq -r '.[] | select({% if item.1.cidr is defined %}.Subnet == "{{ item.1.cidr }}" or {% endif %}.Name == "{{ item.1.name }}") | .Name')
+        if [ -n "$_STALE" ];then
+          echo "$_STALE" | while read -r _s; do
+            [ -z "$_s" ] && continue
+            oc exec -n  {{ cifmw_os_net_setup_namespace }} openstackclient -- \
+            openstack subnet delete "$_s"
+          done
         fi
       loop: >-
         {{
