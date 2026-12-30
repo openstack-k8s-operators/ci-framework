@@ -1,0 +1,37 @@
+# Set Nova instance quota for admin project
+---
+- name: Set Nova instance quota for admin project
+  hosts: "{{ cifmw_target_hook_host | default('localhost') }}"
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ cifmw_openshift_kubeconfig }}"
+    PATH: "{{ cifmw_path }}:{{ ansible_env.PATH }}"
+  vars:
+    instance_quota: -1
+
+  tasks:
+    - name: Get admin project ID
+      ansible.builtin.shell: |
+        oc rsh -n openstack openstackclient \
+          openstack project show admin -f value -c id
+      register: admin_project_id
+      changed_when: false
+
+    - name: Set the admin project instance quota
+      ansible.builtin.shell: |
+        oc rsh -n openstack openstackclient \
+          openstack --os-cloud default quota set \
+          --instances "{{ $instance_quota }}" \
+          {{ admin_project_id.stdout }}
+      changed_when: true
+
+    - name: Verify quota is unlimited
+      ansible.builtin.shell: |
+        oc rsh -n openstack openstackclient \
+          openstack --os-cloud default quota show admin
+      register: quota_show
+      changed_when: false
+
+    - name: Display quota
+      ansible.builtin.debug:
+        msg: "{{ quota_show.stdout_lines }}"

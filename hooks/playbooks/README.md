@@ -79,3 +79,15 @@ no output.
 
 * `cifmw_link2file_files` (str) A comma separated string of file names to be
   replaced.
+
+## nova_unified_limits.yml 
+Set Nova instance quota limit for admin project
+* `cifmw_instance_quota`: (num) Number of Nova instances
+
+## glance_test_images.yml
+Create pod and upload os-test-images
+* `cifmw_file_loader_pod_name`: (str) Pod name
+* `pvc_name` :(str) PVC name
+* `volume_name` : (str) Volume name
+* `container_path`: (str) Path to os-test-images
+* `path_with_images` : (str) Path with images to copy
