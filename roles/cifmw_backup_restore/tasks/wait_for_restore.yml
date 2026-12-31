@@ -33,13 +33,16 @@
   # RBAC/API failure there fails the task instead of looking like an empty
   # phase. The DataDownload read is deliberately non-fatal: right after the
   # Restore CR is created there are legitimately no DataDownloads yet (Velero
-  # creates them asynchronously), and the API call can also fail or return
-  # partial output mid-poll, so a failed or unparseable read falls back to an
+  # creates them asynchronously), and the read can also fail or return
+  # partial output mid-poll, so an unparseable read falls back to a compact
   # empty item list (with a stderr warning) and the wait keeps relying on the
-  # restore phase alone. Parsing and the completion decision are Ansible-side
-  # (see the vars below and the facts after this task); Ansible retries a
-  # single task, so the "phase terminal OR DataDownload failed" condition has
-  # to be evaluated here rather than in two separately polled tasks.
+  # restore phase alone. The validated JSON is re-emitted COMPACT (one line),
+  # so the last stdout line is always parseable JSON and the Jinja parsing
+  # below never sees a partial value. Parsing and the completion decision are
+  # Ansible-side (see the vars below and the facts after this task); Ansible
+  # retries a single task, so the "phase terminal OR DataDownload failed"
+  # condition has to be evaluated here rather than in two separately polled
+  # tasks.
   ansible.builtin.shell: |
     set -euo pipefail
     oc get restore {{ _restore_name }} \
@@ -47,9 +50,7 @@
     echo
     dd_json=$(oc get datadownload -n {{ cifmw_backup_restore_oadp_namespace }} \
       -l velero.io/restore-name={{ _restore_name }} -o json) || dd_json=''
-    if [ -n "$dd_json" ] && printf '%s' "$dd_json" | python3 -m json.tool >/dev/null 2>&1; then
-      printf '%s\n' "$dd_json"
-    else
+    if ! printf '%s' "$dd_json" | python3 -m json.tool --compact 2>/dev/null; then
       echo "oc get datadownload failed or returned invalid JSON this poll; treating it as no DataDownloads yet" >&2
       echo '{"items": []}'
     fi
@@ -57,17 +58,16 @@
   changed_when: false
   vars:
     _phase: "{{ _restore_status.stdout_lines | first | default('Unknown', true) }}"
-    # The DataDownload section of stdout may be absent (the shell can die on
-    # the restore-phase read) or non-JSON (partial write), so only parse it
-    # when it looks like a complete JSON object and treat anything else as
-    # "no DataDownloads this poll".
+    # Single-expression vars only: a multi-statement template here renders as
+    # a string under jinja2_native and breaks the selectattr below. The shell
+    # above guarantees the last stdout line is valid single-line JSON.
     _downloads: >-
-      {% set raw = _restore_status.stdout_lines[1:] | default([]) | join('\n') | trim %}
-      {{ (raw | from_json)['items'] | default([]) if raw.startswith('{') and raw.endswith('}') else [] }}
+      {{ (_restore_status.stdout_lines | last | from_json)['items'] | default([]) }}
     _failed_downloads: >-
       {{ _downloads | selectattr('status.phase', 'equalto', 'Failed') | list }}
   until: >-
-    _phase in ['Completed', 'PartiallyFailed', 'Failed', 'FailedValidation']
+    _restore_status is failed
+    or _phase in ['Completed', 'PartiallyFailed', 'Failed', 'FailedValidation']
     or _failed_downloads | length > 0
   retries: "{{ (cifmw_backup_restore_restore_timeout | int / 10) | int }}"
   delay: 10
@@ -77,10 +77,8 @@
     _restore_phase:
       stdout: "{{ _restore_status.stdout_lines | first | default('Unknown', true) }}"
     _restore_failed_downloads: >-
-      {% set raw = _restore_status.stdout_lines[1:] | default([]) | join('\n') | trim %}
-      {% set downloads = ((raw | from_json)['items'] | default([]))
-                          if raw.startswith('{') and raw.endswith('}') else [] %}
-      {{ downloads | selectattr('status.phase', 'equalto', 'Failed') | list }}
+      {{ (_restore_status.stdout_lines | last | from_json)['items'] | default([])
+         | selectattr('status.phase', 'equalto', 'Failed') | list }}
 
 - name: "Set DataDownload failure fact - {{ _step_name }}"
   ansible.builtin.set_fact:
