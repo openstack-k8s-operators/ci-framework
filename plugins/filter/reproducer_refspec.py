@@ -57,7 +57,7 @@ class FilterModule:
                 "repo information does not contain 'canonical_hostname' field"
             )
         hostname = repo["project"]["canonical_hostname"]
-        if "rdoproject" in hostname or "code.eng" in hostname:
+        if "rdoproject" in hostname or "code.eng" in hostname or "opendev" in hostname:
             if "patchset" not in repo:
                 raise AnsibleFilterError(
                     "repo information does not contain 'patchset' field"

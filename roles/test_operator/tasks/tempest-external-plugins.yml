@@ -1,0 +1,90 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+#
+# Build Tempest CR externalPlugin entries for the plugins listed in
+# cifmw_test_operator_tempest_required_plugins, based on the zuul
+# checkouts. Entries already provided via
+# cifmw_test_operator_tempest_external_plugin take precedence.
+
+- name: Fail when zuul data is not available for required tempest plugins
+  when:
+    - _required_plugins | length > 0
+    - _zuul.projects is not defined
+  vars:
+    _zuul: "{{ zuul_vars.zuul | default(zuul | default({})) }}"
+    _required_plugins: >-
+      {{ stage_vars_dict.cifmw_test_operator_tempest_required_plugins | default([]) }}
+  ansible.builtin.fail:
+    msg: >-
+      cifmw_test_operator_tempest_required_plugins is set, but zuul
+      project data is not available. Either unset the variable or run
+      the job through Zuul (or the reproducer with zuul vars).
+
+- name: Fail when a required tempest plugin is not part of zuul.projects
+  when:
+    - _zuul.projects is defined
+    - item not in _available_plugins
+  vars:
+    _zuul: "{{ zuul_vars.zuul | default(zuul | default({})) }}"
+    _required_plugins: >-
+      {{ stage_vars_dict.cifmw_test_operator_tempest_required_plugins | default([]) }}
+    _available_plugins: "{{ _zuul.projects | dict2items | map(attribute='value.short_name') | list }}"
+  ansible.builtin.fail:
+    msg: >-
+      Required tempest plugin '{{ item }}' not found in zuul.projects.
+      Available projects: {{ _available_plugins }}.
+      Add the plugin repository to the job's required-projects.
+  loop: "{{ _required_plugins }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Add zuul-based plugins to the Tempest CR externalPlugin section
+  when:
+    - _zuul.projects is defined
+    - _repo_url not in _existing_repositories
+  vars:
+    _zuul: "{{ zuul_vars.zuul | default(zuul | default({})) }}"
+    _required_plugins: >-
+      {{ stage_vars_dict.cifmw_test_operator_tempest_required_plugins | default([]) }}
+    _project: >-
+      {{ _zuul.projects | dict2items | selectattr('value.short_name', '==', item) | first }}
+    _repo_url: "https://{{ _project.value.canonical_hostname }}/{{ _project.value.canonical_hostname | cifmw.general.reproducer_gerrit_infix }}{{ _project.value.name }}"
+    _changes: >-
+      {{ (_zuul['items'] | default([]))
+         | selectattr('project.canonical_name', 'defined')
+         | selectattr('project.canonical_name', '==', _project.key)
+         | selectattr('change', 'defined')
+         | list
+         if (_zuul['items'] | default([])) is iterable
+         else [] }}
+    _change_entry: "{{ _changes | first if _changes | length > 0 else {} }}"
+    _plugin_entry: >-
+      {{ {'repository': _repo_url}
+         | combine({'changeRepository': _repo_url,
+                    'changeRefspec': _change_entry | cifmw.general.reproducer_refspec})
+         if _change_entry
+         else {'repository': _repo_url} }}
+    _existing_repositories: >-
+      {{ test_operator_cr.spec.tempestRun.externalPlugin | default([]) | map(attribute='repository') | list }}
+  ansible.builtin.set_fact:
+    test_operator_cr: >-
+      {{ test_operator_cr
+         | combine({'spec': {'tempestRun': {'externalPlugin':
+                   (test_operator_cr.spec.tempestRun.externalPlugin | default([])) + [_plugin_entry]}}},
+                   recursive=true) }}
+  loop: "{{ _required_plugins }}"
+  loop_control:
+    label: "{{ item }}"

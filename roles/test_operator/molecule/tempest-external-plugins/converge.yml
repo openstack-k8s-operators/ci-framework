@@ -1,0 +1,114 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+- name: Converge
+  hosts: all
+  vars:
+    test_operator_cr:
+      spec:
+        tempestRun:
+          externalPlugin:
+            # explicit entry wins over the generated one for the same repo
+            - repository: "https://opendev.org/openstack/octavia-tempest-plugin"
+    stage_vars_dict:
+      cifmw_test_operator_tempest_required_plugins:
+        - whitebox-neutron-tempest-plugin
+        - cinder-tempest-plugin
+        - octavia-tempest-plugin
+    zuul_vars:
+      zuul:
+        projects:
+          opendev.org/x/whitebox-neutron-tempest-plugin:
+            short_name: whitebox-neutron-tempest-plugin
+            canonical_hostname: opendev.org
+            name: x/whitebox-neutron-tempest-plugin
+            src_dir: src/opendev.org/x/whitebox-neutron-tempest-plugin
+            commit: abcdef
+          opendev.org/openstack/cinder-tempest-plugin:
+            short_name: cinder-tempest-plugin
+            canonical_hostname: opendev.org
+            name: openstack/cinder-tempest-plugin
+            src_dir: src/opendev.org/openstack/cinder-tempest-plugin
+            commit: abcdef
+          opendev.org/openstack/octavia-tempest-plugin:
+            short_name: octavia-tempest-plugin
+            canonical_hostname: opendev.org
+            name: openstack/octavia-tempest-plugin
+            src_dir: src/opendev.org/openstack/octavia-tempest-plugin
+            commit: abcdef
+        items:
+          - project:
+              canonical_name: opendev.org/x/whitebox-neutron-tempest-plugin
+              canonical_hostname: opendev.org
+              name: x/whitebox-neutron-tempest-plugin
+            change: "1016709"
+            patchset: "1"
+            branch: master
+  tasks:
+    - name: Include tempest external plugins tasks
+      ansible.builtin.include_role:
+        name: test_operator
+        tasks_from: tempest-external-plugins.yml
+
+    - name: Verify generated externalPlugin entries
+      vars:
+        _plugins: "{{ test_operator_cr.spec.tempestRun.externalPlugin }}"
+      ansible.builtin.assert:
+        that:
+          - _plugins | length == 3
+          - _plugins[0].repository == 'https://opendev.org/openstack/octavia-tempest-plugin'
+          - _plugins[0].changeRepository is not defined
+          - _plugins[1].repository == 'https://opendev.org/x/whitebox-neutron-tempest-plugin'
+          - _plugins[1].changeRepository == 'https://opendev.org/x/whitebox-neutron-tempest-plugin'
+          - _plugins[1].changeRefspec == 'refs/changes/09/1016709/1'
+          - _plugins[2].repository == 'https://opendev.org/openstack/cinder-tempest-plugin'
+          - _plugins[2].changeRepository is not defined
+
+- name: Verify failure on missing plugin
+  hosts: all
+  vars:
+    test_operator_cr:
+      spec:
+        tempestRun: {}
+    stage_vars_dict:
+      cifmw_test_operator_tempest_required_plugins:
+        - whitebox-neutron-tempest-plugin
+    zuul_vars:
+      zuul:
+        projects:
+          opendev.org/openstack/cinder-tempest-plugin:
+            short_name: cinder-tempest-plugin
+            canonical_hostname: opendev.org
+            name: openstack/cinder-tempest-plugin
+        items: []
+  tasks:
+    - name: Include tempest external plugins tasks
+      block:
+        - name: Include tempest external plugins tasks
+          ansible.builtin.include_role:
+            name: test_operator
+            tasks_from: tempest-external-plugins.yml
+      rescue:
+        - name: Verify the run failed on the missing plugin
+          vars:
+            _failure_msgs: >-
+              {{ (ansible_failed_result.results | default([])
+                 | map(attribute='msg') | list)
+                 + [ansible_failed_result.msg | default('')] }}
+          ansible.builtin.assert:
+            that:
+              - "'whitebox-neutron-tempest-plugin' in _failure_msgs | join(' ')"
+            success_msg: Missing plugin correctly fails the run
