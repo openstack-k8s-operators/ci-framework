@@ -41,7 +41,15 @@
   ansible.builtin.import_tasks: 341_remove_console.yml
 
 - name: Set etcd slow profile
-  when: cifmw_devscripts_etcd_slow_profile | bool
+  # Only meaningful for freshly deployed clusters: in the online-reuse
+  # path (ocp_online=true) this play skipped the cluster deploy and the
+  # 300_post cluster-access import above, and the patch task can end up
+  # without a loadable kubeconfig ('oc patch' then retries 60x10s and
+  # fails the run). A reused cluster was already tuned - or deliberately
+  # left untuned - by the run that deployed it.
+  when:
+    - cifmw_devscripts_etcd_slow_profile | bool
+    - not cifmw_devscripts_ocp_online | bool
   tags:
     - devscripts_deploy
   ansible.builtin.import_tasks: 340_etcd_slow_profile.yml
