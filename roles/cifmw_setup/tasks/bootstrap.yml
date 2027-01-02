@@ -11,15 +11,21 @@
 - name: Get customized parameters
   tags:
     - always
+  # Select variable NAMES first and dereference only the matching ones:
+  # piping hostvars through dict2items forces every hostvar value through the
+  # template engine, and Zuul-provided free text such as
+  # zuul.build_refs[].change_message (the commit messages of every ref in the
+  # build) aborts the play with a TemplateSyntaxError whenever a commit
+  # message quotes Jinja syntax.
   ansible.builtin.set_fact:
     ci_framework_params: >-
-      {{
-        hostvars[inventory_hostname] |
-        dict2items |
-        selectattr("key", "match",
-                   "^(cifmw|pre|post)_(?!install_yamls|openshift_token|openshift_login|openshift_kubeconfig).*") |
-        list | items2dict
-      }}
+      {{ ci_framework_params | default({}) |
+         combine({item: hostvars[inventory_hostname][item]}) }}
+  loop: >-
+    {{ hostvars[inventory_hostname].keys() |
+       select("match",
+              "^(cifmw|pre|post)_(?!install_yamls|openshift_token|openshift_login|openshift_kubeconfig).*") |
+       list }}
 
 - name: Install custom CAs as soon as possible
   tags:
