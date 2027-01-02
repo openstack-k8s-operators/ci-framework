@@ -1,4 +1,24 @@
 ---
+# NOTE: The synthetic controller-0 ansible_host (e.g. "controller-0.hypervisor"
+# from libvirt_manager generate_networking_data.yml) only resolves via the
+# loopback alias injected during the deploy/bootstrap path
+# (configure_controller.yml "Inject FQDN in /etc/hosts"). On a freshly
+# (re)provisioned PreMetal host that alias does not exist yet, and the
+# resume path below delegates to controller-0 first, failing with
+# "ssh: Could not resolve hostname controller-0.hypervisor". Create the
+# alias idempotently before any delegation so fresh and reused hosts
+# behave identically. Ref: OSPNW-2266
+- name: Ensure controller-0 FQDN loopback alias exists
+  when:
+    - hostvars['controller-0'] is defined
+    - hostvars['controller-0'].ansible_host is defined
+  become: true
+  ansible.builtin.blockinfile:
+    dest: /etc/hosts
+    block: |-
+      127.0.0.2 {{ hostvars['controller-0'].ansible_host }}
+      ::2 {{ hostvars['controller-0'].ansible_host }}
+
 - name: Synchronize src dir
   ansible.builtin.include_tasks:
     file: sync_src_dir.yml
